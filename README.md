@@ -4,7 +4,7 @@
 
 | 文件 | 作用 |
 |---|---|
-| `Dockerfile` | CUDA 12.8 环境的 Python 3.12 镜像：torch cu128 + diffusers 主分支 + FastAPI 等 |
+| `Dockerfile` | CUDA 12.8 环境的 Python 3.12 镜像：uv 管理依赖（清华 PyPI 镜像）+ torch cu128 + diffusers>=0.43 + FastAPI 等 |
 | `requirements.txt` | Python 依赖（torch 在 Dockerfile 里单独用 cu128 源安装） |
 | `docker-compose.yml` | 推荐启动方式：挂载模型目录、开 GPU、环境变量 |
 | `scripts/prepare_model_diffusers.sh` | 补下 diffusers 需要的仓库根目录组件 |
@@ -41,6 +41,7 @@ hf download MiniMaxAI/MiniMax-H3 \
 ```
 
 - 国内网络可以先 `export HF_ENDPOINT=https://hf-mirror.com`。
+- 没装 `hf` 也没关系：脚本会自动回退到 `uvx --from huggingface_hub hf`（有 uv 即可）。
 - BF16 下 `transformer_ref` 约 61.7GB、`text_encoder`（Qwen3-VL）约 62.1GB，加上 VAE 等，额外要预留约 130GB 磁盘。
 
 ## 1. 启动（在 H3 目录下）
@@ -63,6 +64,8 @@ bash scripts/run_docker.sh
 | `ATTN_BACKEND` | 空 | Hopper 卡可设 `_flash_3_hub`（官方说约快 3 倍） |
 
 首次启动要加载上百 GB 权重，`docker logs -f h3-ref2va` 看到 `pipeline ready` 才算好。
+
+依赖安装说明：镜像里统一用 **uv** 装包——uv 本体和普通包走清华 PyPI 镜像（`UV_DEFAULT_INDEX=https://pypi.tuna.tsinghua.edu.cn/simple`），torch 用 `uv pip install --torch-backend=cu128` 走 PyTorch 官方 cu128 源；diffusers 用 0.43+ 稳定版（已自带 MiniMax-H3 的 ModularPipeline），不需要再从 GitHub 装。
 
 ## 2. 验证和调用
 
@@ -112,5 +115,5 @@ bash scripts/run_docker.sh
 
 - 这是 diffusers 的参考实现，没有 SGLang 的 Ulysses 多卡并行、在线 FP8、稀疏注意力、Cache-DiT 等优化，一条几分钟属于正常。
 - 服务里用一把锁把生成串行化（单卡同时只跑一个请求）；要并发就起多个实例。
-- 如果 `from diffusers import ModularPipeline` 报错，说明环境里的 diffusers 太旧——Dockerfile 装的是 GitHub 主分支，重新 build 即可。
+- 如果 `from diffusers import ModularPipeline` 报错，说明环境里的 diffusers 太旧——Dockerfile 装的是 diffusers>=0.43，重新 build 即可。
 - 参考来源：Hugging Face 模型卡 `MiniMaxAI/MiniMax-H3`、diffusers 的 MiniMax-H3 文档（`ModularPipeline` / Ref2VA 示例 / 显存配方）。
