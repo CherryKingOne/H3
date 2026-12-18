@@ -1,0 +1,11 @@
+# torch / torchvision 在 Dockerfile 里用 cu128 源单独安装
+# MiniMax-H3 的 ModularPipeline 目前还在 diffusers 主分支上，stable 版可能没有
+git+https://github.com/huggingface/diffusers
+transformers
+accelerate
+av
+torchao
+huggingface_hub
+fastapi
+uvicorn[standard]
+python-multipart

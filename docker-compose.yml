@@ -1,0 +1,27 @@
+services:
+  h3-ref2va:
+    build: .
+    image: h3-diffusers:cu128
+    container_name: h3-ref2va
+    restart: unless-stopped
+    ports:
+      - "${PORT:-8000}:8000"
+    environment:
+      MODEL_PATH: /models/MiniMax-H3
+      # bf16：官方参考实现，单卡 >=80GB（或大内存 + 自动 CPU offload）
+      # int8：24–32GB 消费卡（int8 量化 + block 级 offload，host 内存约 75GB+）
+      LOAD_MODE: ${LOAD_MODE:-bf16}
+      MEMORY_RESERVE_MARGIN: ${MEMORY_RESERVE_MARGIN:-}
+      ATTN_BACKEND: ${ATTN_BACKEND:-}
+      HF_HUB_OFFLINE: "1"
+    volumes:
+      - ${HOST_MODEL_DIR:-/data/MINIMAX-H3/models/MiniMax-H3}:/models/MiniMax-H3:ro
+    ipc: host
+    shm_size: "16gb"
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
