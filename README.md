@@ -25,8 +25,12 @@ diffusers 的 `ModularPipeline` 不读 `Ref2VA/` 那套，它要的是同一个�
 在服务器上执行（只需一次，已下好的 `FL2VA/`、`Ref2VA/` 不会重下）：
 
 ```bash
+# 大文件下载怕 SSH 断线，建议放 tmux 里跑（tmux new -s h3，Ctrl+B 再按 D 退出）
 bash scripts/prepare_model_diffusers.sh /data/MINIMAX-H3/models/MiniMax-H3
 ```
+
+- 中断了直接重跑同一条命令即可：脚本默认关掉 Xet（`HF_HUB_DISABLE_XET=1`），走 HTTP Range 断点续传，失败还会自动重试 30 次。
+- 每个 `--include` 只跟一个 pattern（新版 `hf` CLI 的 `--include` 是可重复选项；写成 `--include a b c` 会把 `b c` 当成文件名，导致 `--include` 被忽略）。
 
 等价的手动命令：
 
@@ -34,9 +38,10 @@ bash scripts/prepare_model_diffusers.sh /data/MINIMAX-H3/models/MiniMax-H3
 pip install -U huggingface_hub
 hf auth login   # 仓库是 gated，需要先在模型页接受协议
 hf download MiniMaxAI/MiniMax-H3 \
-  --include model_index.json modular_model_index.json \
-    "transformer_ref/*" "text_encoder/*" "tokenizer/*" "processor/*" \
-    "vae/*" "audio_vae/*" "scheduler/*" "audio_scheduler/*" \
+  --include model_index.json --include modular_model_index.json \
+  --include "transformer_ref/*" --include "text_encoder/*" --include "tokenizer/*" \
+  --include "processor/*" --include "vae/*" --include "audio_vae/*" \
+  --include "scheduler/*" --include "audio_scheduler/*" \
   --local-dir /data/MINIMAX-H3/models/MiniMax-H3
 ```
 
