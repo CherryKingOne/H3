@@ -1,8 +1,8 @@
 """MiniMax-H3 Ref2VA 本地部署服务（纯 diffusers，不使用 SGLang / vLLM）。
 
 加载方式（环境变量 LOAD_MODE）：
-  bf16  diffusers 官方 BF16 配方 + ComponentsManager 自动 CPU offload（默认，单卡 >=80GB）
-  int8  diffusers 官方 int8 量化 + block 级 offload 配方（24–32GB 消费卡）
+  int8  diffusers 官方 int8 量化 + block 级 offload 配方（默认，48GB / 24–32GB 消费卡）
+  bf16  diffusers 官方 BF16 配方 + ComponentsManager 自动 CPU offload（单卡 >=80GB）
 
 接口：
   GET  /healthz
@@ -26,7 +26,7 @@ logging.basicConfig(level=logging.INFO, format="[h3] %(asctime)s %(levelname)s %
 log = logging.getLogger("h3")
 
 MODEL_PATH = os.environ.get("MODEL_PATH", "/models/MiniMax-H3")
-LOAD_MODE = os.environ.get("LOAD_MODE", "bf16").lower()
+LOAD_MODE = os.environ.get("LOAD_MODE", "int8").lower()
 DEVICE = os.environ.get("DEVICE", "cuda")
 WORKFLOW = "ref2va"
 FPS = 24

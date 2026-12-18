@@ -8,9 +8,9 @@ services:
       - "${PORT:-8000}:8000"
     environment:
       MODEL_PATH: /models/MiniMax-H3
-      # bf16：官方参考实现，单卡 >=80GB（或大内存 + 自动 CPU offload）
-      # int8：24–32GB 消费卡（int8 量化 + block 级 offload，host 内存约 75GB+）
-      LOAD_MODE: ${LOAD_MODE:-bf16}
+      # int8：默认，48GB / 24–32GB 卡（int8 量化 + block 级 offload，host 内存约 75GB+）
+      # bf16：单卡 >=80GB（或大内存 + 自动 CPU offload）
+      LOAD_MODE: ${LOAD_MODE:-int8}
       MEMORY_RESERVE_MARGIN: ${MEMORY_RESERVE_MARGIN:-}
       ATTN_BACKEND: ${ATTN_BACKEND:-}
       HF_HUB_OFFLINE: "1"

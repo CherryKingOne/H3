@@ -6,7 +6,7 @@ cd "$(dirname "$0")/.."
 
 IMAGE="${IMAGE:-h3-diffusers:cu128}"
 PORT="${PORT:-8000}"
-LOAD_MODE="${LOAD_MODE:-bf16}"          # bf16 | int8
+LOAD_MODE="${LOAD_MODE:-int8}"          # int8（默认，48GB 卡）| bf16（80GB 卡）
 HOST_MODEL_DIR="${HOST_MODEL_DIR:-/data/MINIMAX-H3/models/MiniMax-H3}"
 
 echo "==> docker build $IMAGE"

@@ -58,7 +58,7 @@ bash scripts/run_docker.sh
 |---|---|---|
 | `HOST_MODEL_DIR` | `/data/MINIMAX-H3/models/MiniMax-H3` | 宿主机模型目录，挂到容器 `/models/MiniMax-H3`（只读） |
 | `PORT` | `8000` | 对外端口 |
-| `LOAD_MODE` | `bf16` | `bf16` 或 `int8`，见下面显存表 |
+| `LOAD_MODE` | `int8` | `int8`（默认，48GB 卡）或 `bf16`（80GB 卡），见下面显存表 |
 | `MEMORY_RESERVE_MARGIN` | 空 | 传给 `enable_auto_cpu_offload`，比如 `12GB` |
 | `ATTN_BACKEND` | 空 | Hopper 卡可设 `_flash_3_hub`（官方说约快 3 倍） |
 
@@ -93,17 +93,17 @@ curl -X POST http://127.0.0.1:8000/v1/ref2va \
 
 | 卡 | LOAD_MODE | 说明 |
 |---|---|---|
-| 单卡 80GB（A100/H100） | `bf16`（默认） | 官方 `ComponentsManager` 自动 CPU offload：权重放 host 内存，按需搬上 GPU |
-| 单卡 48GB（RTX 6000 Ada / L40S / A6000） | `int8` | 沿用 diffusers 文档的 int8 + block 级 offload 配方，48GB 余量更大（实测 block offload 峰值约 21GB） |
+| 单卡 48GB（RTX 6000 Ada / L40S / A6000） | `int8`（默认） | 沿用 diffusers 文档的 int8 + block 级 offload 配方，48GB 余量更大（实测 block offload 峰值约 21GB） |
 | 24–32GB（4090/5090） | `int8` | diffusers 文档的低显存配方：两个大组件 int8 量化 + transformer block 级 offload；host 内存约 75GB+ |
+| 单卡 80GB（A100/H100） | `bf16` | 官方 `ComponentsManager` 自动 CPU offload：权重放 host 内存，按需搬上 GPU |
 | 12–16GB | — | 文档还要求再给视频 VAE 做 leaf 级 offload + 960×544 小画布，本脚本没带 |
 
-48GB 卡启动示例：
+默认就是 `int8`（48GB 卡），直接启动即可：
 
 ```bash
-LOAD_MODE=int8 docker compose up -d --build
+docker compose up -d --build
 # 或
-LOAD_MODE=int8 bash scripts/run_docker.sh
+bash scripts/run_docker.sh
 ```
 
 `bf16` 模式下权重全在 host 内存里，建议内存 ≥ 128GB（61.7GB transformer + 62.1GB text encoder）。
