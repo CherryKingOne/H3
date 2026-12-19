@@ -2,6 +2,8 @@
 
 上传参考图 / 视频 / 音频，调用 MiniMax-H3 `ref2va` 工作流生成一条带音轨的视频（MP4）。同步接口：生成完成后返回 JSON，其中 `url` 指向生成视频的下载 / 播放地址（`GET /v1/files/{filename}`）。
 
+需要先拿到任务 ID 再查进度时，请改用 [POST /v1/jobs](./jobs.md)。两种接口接受相同的表单字段。
+
 ## 1. 接口概述
 
 | 项目 | 内容 |
@@ -78,6 +80,7 @@
 | `200` | 生成成功，返回结果 JSON | `application/json` |
 | `400` | 业务参数错误 | `application/json` |
 | `422` | 请求字段校验失败（FastAPI） | `application/json` |
+| `429` | 队列已满，稍后重新提交 | `application/json` |
 | `500` | 生成过程异常 | `application/json` |
 | `503` | 模型尚未加载完成 | `application/json` |
 
@@ -123,7 +126,7 @@ content-length: 214
 
 错误响应均为 `application/json`：
 
-- 业务错误（400 / 500 / 503）：`{"detail": "<错误说明>"}`
+- 业务错误（400 / 429 / 500 / 503）：`{"detail": "<错误说明>"}`
 - 参数校验错误（422）：`{"detail": [{"type": "...", "loc": ["body", "prompt"], "msg": "...", "input": ...}]}`
 
 | 状态码 | 触发条件 | 响应体示例 |
@@ -131,6 +134,8 @@ content-length: 214
 | `400` | 未上传任何参考文件 | `{"detail": "至少上传一个参考文件（images / videos / audios 任意一个）"}` |
 | `400` | `height` / `width` 只传了一个 | `{"detail": "height 和 width 要么都不传，要么都传（32 的倍数）"}` |
 | `422` | 缺少 `prompt` 或字段类型不合法 | 见下方 422 示例 |
+| `429` | 提交中、排队中和执行中的任务总数已达 `MAX_JOBS` | `{"detail": "任务队列已满，请稍后重试"}` |
+| `500` | 保存任务素材失败 | `{"detail": "保存任务素材失败"}` |
 | `500` | 生成阶段异常（素材格式 / 时长不符、显存或内存不足等） | `{"detail": "生成失败: <ExceptionType>: <message>"}` |
 | `503` | 模型未加载完成 | `{"detail": "model is still loading"}` |
 
@@ -159,14 +164,14 @@ content-length: 214
 curl -sS -X POST http://127.0.0.1:8000/v1/ref2va \
   --form-string 'prompt=<Picture 1> 中的人物对着镜头微笑，自然眨眼，镜头缓慢推近，画面稳定。' \
   -F 'images=@/path/to/ref.png' \
-  -o result.json \
+  -o sync-result.json \
   -w 'HTTP %{http_code}，耗时 %{time_total}s\n'
 
 # 查看结果 JSON
-cat result.json
+cat sync-result.json
 ```
 
-生成成功后，`result.json` 形如：
+生成成功后，`sync-result.json` 形如：
 
 ```json
 {"job_id":"7c1f0b8e4a5d4d0f9a2b3c4d5e6f7a8b","file":"7c1f0b8e4a5d4d0f9a2b3c4d5e6f7a8b.mp4","url":"http://127.0.0.1:8000/v1/files/7c1f0b8e4a5d4d0f9a2b3c4d5e6f7a8b.mp4","size_bytes":6830000,"elapsed_s":1932.4}
@@ -175,7 +180,7 @@ cat result.json
 用返回的 `url` 下载视频：
 
 ```bash
-url=$(python3 -c 'import json; print(json.load(open("result.json"))["url"])')
+url=$(python3 -c 'import json; print(json.load(open("sync-result.json"))["url"])')
 curl -sS -o out.mp4 "$url"
 file out.mp4   # 应显示 ISO Media / MP4
 ```
@@ -188,11 +193,11 @@ curl -sS -X POST http://117.50.191.82:8000/v1/ref2va \
   -F 'images=@人物.png' \
   -F 'height=1280' \
   -F 'width=736' \
-  -o result.json \
+  -o sync-result.json \
   -w 'HTTP %{http_code}，耗时 %{time_total}s\n'
 
-cat result.json
-url=$(python3 -c 'import json; print(json.load(open("result.json"))["url"])')
+cat sync-result.json
+url=$(python3 -c 'import json; print(json.load(open("sync-result.json"))["url"])')
 curl -sS -o ref2va_9x16.mp4 "$url"
 ```
 
@@ -209,7 +214,7 @@ curl -sS -X POST http://127.0.0.1:8000/v1/ref2va \
   -F 'images=@ref2.jpg' \
   -F 'videos=@motion.mp4' \
   -F 'audios=@voice.wav' \
-  -o result.json \
+  -o sync-result.json \
   -w 'HTTP %{http_code}，耗时 %{time_total}s\n'
 ```
 
@@ -262,18 +267,18 @@ with open("out.mp4", "wb") as f:
 ### 4.6 curl 错误检查
 
 ```bash
-code=$(curl -sS -o result.json -w '%{http_code}' -X POST http://127.0.0.1:8000/v1/ref2va \
+code=$(curl -sS -o sync-result.json -w '%{http_code}' -X POST http://127.0.0.1:8000/v1/ref2va \
   --form-string 'prompt=<Picture 1> 微笑着眨眼' \
   -F 'images=@ref.png')
-if [ "$code" != "200" ]; then echo "HTTP $code"; cat result.json; echo; fi
+if [ "$code" != "200" ]; then echo "HTTP $code"; cat sync-result.json; echo; fi
 ```
 
 ## 5. 服务端行为与调用建议
 
 - **结果持久化**：生成完成后 MP4 从临时目录移动到 `OUTPUT_DIR`（默认 `<项目根目录>/outputs/<job_id>.mp4`），返回的 `url` 可立即下载；超过 `OUTPUT_TTL_HOURS`（默认 168 小时）的文件在服务启动或后续生成请求时自动清理，`OUTPUT_TTL_HOURS<=0` 关闭清理。
 - **URL 前缀**：默认按请求的 `Host` 生成；若通过反向代理访问或需要固定外网地址，设置环境变量 `PUBLIC_BASE_URL`（如 `http://117.50.191.82:8000`）。
-- **串行执行**：生成阶段由全局互斥锁保护，同一时间只处理一个请求；`elapsed_s` 只计生成耗时（`pipe()` 推理 + 编码），不含排队等待。客户端读取超时应设长（`curl` 默认不限时；`requests` 建议 3600 秒）。
+- **串行执行**：同步和异步任务按入队顺序逐个执行。`elapsed_s` 不含排队等待。同步调用应为排队和生成预留充足时间。
 - **耗时参考**：与画布面积、帧数正相关。实测 48 GB RTX 4090、int8 模式、默认画布、124 帧约 32 分钟；官方说明 960 × 544 每步约比 1344 × 768 快 2.3 倍。建议先以单张图 + `num_frames=124` + `height=544` + `width=960` 跑通链路，再增加参考素材和分辨率。
-- **临时文件**：上传素材与中间输出位于服务端 `/tmp/h3_<job>_*`，生成结束后自动删除；需保证 `/tmp` 空间足够容纳参考素材与输出文件。
+- **临时文件**：服务端将临时素材保存在 `OUTPUT_DIR/.jobs/` 中，任务结束后自动清理。请为排队中的素材和生成的 MP4 预留空间。
 - **结果复现**：固定 `seed`，保持参考素材内容、上传顺序和全部参数一致，可复现结果。
 - **排错**：`500` 的详细 traceback 仅记录在服务端日志（`run_local.log`），客户端只收到一行 `detail`。

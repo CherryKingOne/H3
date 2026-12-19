@@ -1,6 +1,6 @@
 # GET /v1/files/{filename}
 
-下载或播放 `/v1/ref2va` 生成的 MP4 视频。URL 直接由 `/v1/ref2va` 的响应字段 `url` 给出。
+下载或播放生成的 MP4 视频。[查询异步任务](./jobs.md#2-查询任务)得到 `status: "succeeded"` 后，使用返回的 `url`。[同步生成](./ref2va.md)成功后也会返回同样的字段。
 
 ## 1. 接口概述
 

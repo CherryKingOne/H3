@@ -6,27 +6,34 @@
 
 接口：
   GET  /healthz
-  POST /v1/ref2va          multipart/form-data：prompt, num_frames, seed, height, width, images[], videos[], audios[]
-                           成功返回 JSON（含生成结果的下载 URL）
+  POST /v1/jobs            上传参考素材，返回任务 ID 和查询地址
+  GET  /v1/jobs/{job_id}   查询进度、错误或下载地址
+  POST /v1/ref2va          兼容同步调用，等待同一队列中的任务完成
   GET  /v1/files/{name}    下载 / 播放生成结果（MP4）
-
-生成结果持久化到 OUTPUT_DIR（默认 <项目根目录>/outputs），超过 OUTPUT_TTL_HOURS 自动清理。
 """
+import asyncio
 import logging
 import os
-import re
-import shutil
-import tempfile
-import threading
-import time
-import uuid
+from concurrent.futures import Future
 from contextlib import asynccontextmanager
-from typing import Optional
+from functools import partial
+from queue import Full
+from typing import Annotated, Literal
 
-import torch
-from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
+from fastapi import (
+    Depends,
+    FastAPI,
+    File,
+    Form,
+    HTTPException,
+    Request,
+    Response,
+    UploadFile,
+)
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
+
+from .jobs import JobQueue, Task, reserve_output
 
 logging.basicConfig(level=logging.INFO, format="[h3] %(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("h3")
@@ -41,9 +48,28 @@ FPS = 24
 OUTPUT_DIR = os.path.abspath(os.environ.get("OUTPUT_DIR", os.path.join(ROOT_DIR, "outputs")))
 OUTPUT_TTL_HOURS = float(os.environ.get("OUTPUT_TTL_HOURS", "168"))  # <=0 表示不清理
 PUBLIC_BASE_URL = os.environ.get("PUBLIC_BASE_URL", "").rstrip("/")  # 为空时按请求的 Host 生成 URL
-FILE_NAME_RE = re.compile(r"^[0-9a-f]{32}\.mp4$")
+MAX_JOBS = int(os.environ.get("MAX_JOBS", "8"))
 
-_state = {"pipe": None, "lock": threading.Lock()}
+
+class JobAccepted(BaseModel):
+    job_id: str = Field(description="任务 ID，32 位十六进制")
+    status: Literal["queued"] = "queued"
+    status_url: str = Field(description="查询任务状态的地址")
+
+
+class JobStatus(BaseModel):
+    job_id: str
+    status_url: str
+    status: Literal["queued", "running", "succeeded", "failed"]
+    queue_position: int | None = Field(None, description="等待队列中的位置，从 1 开始")
+    stage: Literal["preparing", "generating", "encoding"] | None = Field(
+        None, description="准备素材、模型生成（含解码）或 MP4 编码"
+    )
+    elapsed_s: float | None = Field(None, description="从开始执行起的秒数，不含排队")
+    file: str | None = None
+    url: str | None = Field(None, description="成功后可直接下载或播放的地址")
+    size_bytes: int | None = None
+    error: str | None = Field(None, description="任务失败原因")
 
 
 class Ref2vaResponse(BaseModel):
@@ -54,26 +80,8 @@ class Ref2vaResponse(BaseModel):
     elapsed_s: float = Field(description="服务端生成耗时（秒，不含排队）")
 
 
-def _cleanup_old_outputs() -> int:
-    """删除 OUTPUT_DIR 下超过 OUTPUT_TTL_HOURS 的 mp4 文件，返回删除数量。"""
-    if OUTPUT_TTL_HOURS <= 0 or not os.path.isdir(OUTPUT_DIR):
-        return 0
-    cutoff = time.time() - OUTPUT_TTL_HOURS * 3600
-    removed = 0
-    for name in os.listdir(OUTPUT_DIR):
-        if not FILE_NAME_RE.match(name):
-            continue
-        path = os.path.join(OUTPUT_DIR, name)
-        try:
-            if os.path.isfile(path) and os.path.getmtime(path) < cutoff:
-                os.remove(path)
-                removed += 1
-        except OSError:
-            log.warning("清理过期输出失败：%s", path, exc_info=True)
-    return removed
-
-
 def _build_pipe():
+    import torch
     from diffusers import ComponentsManager, ModularPipeline
 
     if LOAD_MODE == "int8":
@@ -117,11 +125,11 @@ def _build_pipe():
         pipe.load_components(dtype=torch.bfloat16)
         pipe.transformer_ref.requires_grad_(False)
         pipe.text_encoder.requires_grad_(False)
-        offload = dict(
-            onload_device=torch.device(DEVICE),
-            offload_device=torch.device("cpu"),
-            use_stream=True,
-        )
+        offload = {
+            "onload_device": torch.device(DEVICE),
+            "offload_device": torch.device("cpu"),
+            "use_stream": True,
+        }
         pipe.transformer_ref.enable_group_offload(
             offload_type="block_level", num_blocks_per_group=1, **offload
         )
@@ -151,24 +159,53 @@ def _build_pipe():
     return pipe
 
 
+def _generate(pipe, task: Task, set_stage):
+    import torch
+    from diffusers.modular_pipelines.minimax_h3 import (
+        MiniMaxH3AudioReference,
+        MiniMaxH3ImageReference,
+        MiniMaxH3VideoReference,
+    )
+    from diffusers.utils.export_utils import encode_video
+
+    loaders = {"img": MiniMaxH3ImageReference, "vid": MiniMaxH3VideoReference, "aud": MiniMaxH3AudioReference}
+    refs = [loaders[kind].from_file(str(path)) for kind, path in task.references]
+    params = task.params.copy()
+    generator = torch.Generator().manual_seed(params.pop("seed"))
+    set_stage("generating")
+    results = pipe(
+        **params, references=refs, generator=generator, output=["videos", "audio", "sampling_rate"]
+    )
+    set_stage("encoding")
+    encode_video(
+        results["videos"][0],
+        fps=FPS,
+        output_path=str(task.workdir / f"{task.job_id}.mp4"),
+        audio=results["audio"][0],
+        audio_sample_rate=results["sampling_rate"],
+    )
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    os.makedirs(OUTPUT_DIR, exist_ok=True)
-    removed = _cleanup_old_outputs()
-    if removed:
-        log.info("cleaned %d expired output file(s) in %s", removed, OUTPUT_DIR)
-    log.info("loading MiniMax-H3 (mode=%s, workflow=%s) from %s", LOAD_MODE, WORKFLOW, MODEL_PATH)
-    _state["pipe"] = _build_pipe()
-    log.info("pipeline ready (outputs -> %s)", OUTPUT_DIR)
-    yield
-    _state["pipe"] = None
+    with reserve_output(OUTPUT_DIR):
+        log.info("loading MiniMax-H3 (mode=%s, workflow=%s) from %s", LOAD_MODE, WORKFLOW, MODEL_PATH)
+        pipe = _build_pipe()
+        jobs = JobQueue(OUTPUT_DIR, OUTPUT_TTL_HOURS, MAX_JOBS, partial(_generate, pipe))
+        app.state.jobs = jobs
+        log.info("pipeline ready (outputs -> %s)", OUTPUT_DIR)
+        try:
+            yield
+        finally:
+            app.state.jobs = None
+            jobs.close()
 
 
 app = FastAPI(
     title="MiniMax-H3 Ref2VA (diffusers)",
     description=(
         "MiniMax-H3 ref2va 工作流（diffusers ModularPipeline + FastAPI）：上传参考图 / 视频 / 音频，"
-        "生成带音轨的 MP4 视频并返回 JSON（含下载 URL）。详细说明见仓库 docs/ref2va.md、docs/files.md、docs/healthz.md。"
+        "通过 POST /v1/jobs 获取任务 ID，GET /v1/jobs/{job_id} 查询状态及 MP4 下载地址。"
     ),
     lifespan=lifespan,
 )
@@ -179,7 +216,7 @@ app = FastAPI(
     summary="健康检查",
     responses={
         200: {
-            "description": "服务状态：status=ok 表示模型已加载、可以调用 /v1/ref2va",
+            "description": "服务状态：status=ok 表示模型已加载、可以提交任务",
             "content": {
                 "application/json": {
                     "example": {
@@ -193,20 +230,103 @@ app = FastAPI(
     },
 )
 def healthz():
+    import torch
+
     gpu = None
     if torch.cuda.is_available():
         p = torch.cuda.get_device_properties(0)
         gpu = {"name": p.name, "mem_total_gb": round(p.total_memory / 2**30, 1)}
     return {
-        "status": "ok" if _state["pipe"] is not None else "loading",
+        "status": "ok" if getattr(app.state, "jobs", None) is not None else "loading",
         "load_mode": LOAD_MODE,
         "gpu": gpu,
     }
 
 
+def _base_url(request: Request) -> str:
+    return PUBLIC_BASE_URL or str(request.base_url).rstrip("/")
+
+
+def _submit(
+    request: Request,
+    prompt: Annotated[str, Form()],
+    num_frames: Annotated[int, Form()] = 124,
+    seed: Annotated[int, Form()] = 0,
+    height: Annotated[int | None, Form()] = None,
+    width: Annotated[int | None, Form()] = None,
+    images: Annotated[list[UploadFile] | None, File()] = None,
+    videos: Annotated[list[UploadFile] | None, File()] = None,
+    audios: Annotated[list[UploadFile] | None, File()] = None,
+):
+    jobs = getattr(request.app.state, "jobs", None)
+    if jobs is None:
+        raise HTTPException(503, "model is still loading")
+    if not (images or videos or audios):
+        raise HTTPException(400, "至少上传一个参考文件（images / videos / audios 任意一个）")
+    if (height is None) != (width is None):
+        raise HTTPException(400, "height 和 width 要么都不传，要么都传（32 的倍数）")
+
+    params = {"prompt": prompt, "num_frames": num_frames, "seed": seed}
+    if height is not None:
+        params.update(height=height, width=width)
+    uploads = []
+    # 每种参考素材单独编号，传给模型时维持图片、视频、音频的顺序。
+    for kind, files in (("img", images), ("vid", videos), ("aud", audios)):
+        for i, upload in enumerate(files or []):
+            suffix = os.path.splitext(upload.filename or "")[1] or ".bin"
+            uploads.append((kind, f"{kind}_{i}{suffix}", upload.file))
+    try:
+        return jobs.submit(params, uploads)
+    except Full:
+        raise HTTPException(429, "任务队列已满，请稍后重试") from None
+    except OSError:
+        log.exception("保存任务素材失败")
+        raise HTTPException(500, "保存任务素材失败") from None
+
+
+Submission = Annotated[tuple[str, Future], Depends(_submit)]
+
+
+@app.post(
+    "/v1/jobs",
+    status_code=202,
+    summary="提交 Ref2VA 任务，上传后立即返回查询地址",
+    response_model=JobAccepted,
+    responses={
+        400: {"description": "缺少参考素材或只提供了一个尺寸"},
+        429: {"description": "任务队列已满，请稍后重试"},
+        500: {"description": "保存任务素材失败"},
+        503: {"description": "模型尚未就绪"},
+    },
+)
+async def create_job(request: Request, response: Response, submission: Submission):
+    job_id, _ = submission
+    status_url = f"{_base_url(request)}/v1/jobs/{job_id}"
+    response.headers["Location"] = status_url
+    return JobAccepted(job_id=job_id, status_url=status_url)
+
+
+@app.get(
+    "/v1/jobs/{job_id}",
+    summary="查询排队位置、生成阶段、失败原因或完成后的下载地址",
+    response_model=JobStatus,
+    response_model_exclude_none=True,
+    responses={404: {"description": "任务不存在或已过期"}},
+)
+def get_job(job_id: str, request: Request, response: Response):
+    result = request.app.state.jobs.status(job_id)
+    if result is None:
+        raise HTTPException(404, "job not found")
+    base = _base_url(request)
+    response.headers["Cache-Control"] = "no-store"
+    if result["status"] == "succeeded":
+        result["url"] = f"{base}/v1/files/{result['file']}"
+    return JobStatus(job_id=job_id, status_url=f"{base}/v1/jobs/{job_id}", **result)
+
+
 @app.post(
     "/v1/ref2va",
-    summary="参考素材生成视频（Ref2VA）",
+    summary="同步生成视频（兼容旧调用，长任务建议用 POST /v1/jobs）",
     response_model=Ref2vaResponse,
     responses={
         200: {
@@ -248,6 +368,7 @@ def healthz():
                 }
             },
         },
+        429: {"description": "任务队列已满，请稍后重试"},
         500: {
             "description": "生成过程报错（参考素材格式 / 时长不符、显存 / 内存问题等）",
             "content": {
@@ -262,94 +383,19 @@ def healthz():
         },
     },
 )
-def ref2va(
-    request: Request,
-    prompt: str = Form(...),
-    num_frames: int = Form(124),
-    seed: int = Form(0),
-    height: Optional[int] = Form(None),
-    width: Optional[int] = Form(None),
-    images: Optional[list[UploadFile]] = File(None),
-    videos: Optional[list[UploadFile]] = File(None),
-    audios: Optional[list[UploadFile]] = File(None),
-):
-    pipe = _state["pipe"]
-    if pipe is None:
-        raise HTTPException(503, "model is still loading")
-    if not (images or videos or audios):
-        raise HTTPException(400, "至少上传一个参考文件（images / videos / audios 任意一个）")
-    if bool(height) != bool(width):
-        raise HTTPException(400, "height 和 width 要么都不传，要么都传（32 的倍数）")
-
-    from diffusers.modular_pipelines.minimax_h3 import (
-        MiniMaxH3AudioReference,
-        MiniMaxH3ImageReference,
-        MiniMaxH3VideoReference,
+async def ref2va(request: Request, submission: Submission):
+    job_id, future = submission
+    # 兼容旧客户端。断开长连接不会取消已提交的任务，也不占用处理查询的线程。
+    result = await asyncio.shield(asyncio.wrap_future(future))
+    if result["status"] == "failed":
+        raise HTTPException(500, f"生成失败: {result['error']}")
+    return Ref2vaResponse(
+        job_id=job_id,
+        file=result["file"],
+        url=f"{_base_url(request)}/v1/files/{result['file']}",
+        size_bytes=result["size_bytes"],
+        elapsed_s=result["elapsed_s"],
     )
-    from diffusers.utils.export_utils import encode_video
-
-    job = uuid.uuid4().hex
-    workdir = tempfile.mkdtemp(prefix=f"h3_{job}_")
-    refs = []
-    try:
-        # 顺序：图片 -> 视频 -> 音频；prompt 里按同模态从 1 开始写 <Picture 1> <Video 1> <Audio 1>
-        for prefix, files, cls in (
-            ("img", images, MiniMaxH3ImageReference),
-            ("vid", videos, MiniMaxH3VideoReference),
-            ("aud", audios, MiniMaxH3AudioReference),
-        ):
-            for i, f in enumerate(files or []):
-                suffix = os.path.splitext(f.filename or "")[1] or ".bin"
-                path = os.path.join(workdir, f"{prefix}_{i}{suffix}")
-                with open(path, "wb") as w:
-                    w.write(f.file.read())
-                refs.append(cls.from_file(path))
-
-        kwargs = dict(
-            prompt=prompt,
-            references=refs,
-            num_frames=num_frames,
-            generator=torch.Generator().manual_seed(seed),
-            output=["videos", "audio", "sampling_rate"],
-        )
-        if height and width:
-            kwargs["height"], kwargs["width"] = height, width
-
-        out_path = os.path.join(workdir, f"{job}.mp4")
-        t0 = time.monotonic()
-        with _state["lock"]:  # 单卡串行，避免显存打架
-            results = pipe(**kwargs)
-            encode_video(
-                results["videos"][0],
-                fps=FPS,
-                output_path=out_path,
-                audio=results["audio"][0],
-                audio_sample_rate=results["sampling_rate"],
-            )
-        elapsed = round(time.monotonic() - t0, 1)
-
-        # 持久化输出：响应返回时 URL 必须立即可用
-        os.makedirs(OUTPUT_DIR, exist_ok=True)
-        final_path = os.path.join(OUTPUT_DIR, f"{job}.mp4")
-        shutil.move(out_path, final_path)
-        _cleanup_old_outputs()
-
-        rel_url = f"/v1/files/{job}.mp4"
-        base = PUBLIC_BASE_URL or str(request.base_url).rstrip("/")
-        return Ref2vaResponse(
-            job_id=job,
-            file=f"{job}.mp4",
-            url=f"{base}{rel_url}",
-            size_bytes=os.path.getsize(final_path),
-            elapsed_s=elapsed,
-        )
-    except HTTPException:
-        raise
-    except Exception as e:  # noqa: BLE001
-        log.exception("ref2va failed")
-        raise HTTPException(500, f"生成失败: {type(e).__name__}: {e}")
-    finally:
-        shutil.rmtree(workdir, ignore_errors=True)
 
 
 @app.get(
@@ -372,11 +418,9 @@ def ref2va(
         },
     },
 )
-def get_file(filename: str):
-    if not FILE_NAME_RE.match(filename):
-        raise HTTPException(404, "file not found")
-    path = os.path.join(OUTPUT_DIR, filename)
-    if not os.path.isfile(path):
+def get_file(filename: str, request: Request):
+    path = request.app.state.jobs.video_path(filename)
+    if path is None:
         raise HTTPException(404, "file not found")
     return FileResponse(
         path,

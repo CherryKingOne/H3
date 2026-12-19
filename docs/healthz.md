@@ -1,6 +1,6 @@
 # GET /healthz
 
-健康检查接口。返回服务是否已加载完模型，以及 GPU 基本信息。
+健康检查接口。返回服务是否已加载完模型，以及 GPU 基本信息。查看单个任务的进度请用 [GET /v1/jobs/{job_id}](./jobs.md#2-查询任务)。
 
 ## 1. 接口概述
 
@@ -24,7 +24,7 @@ curl -sS http://127.0.0.1:8000/healthz
 
 | 字段 | 类型 | 说明 |
 | --- | --- | --- |
-| `status` | string | 服务状态：`ok` 表示模型已加载、可调用 `/v1/ref2va`；`loading` 表示模型未就绪 |
+| `status` | string | 服务状态：`ok` 表示模型已加载、可调用 `/v1/jobs` 或 `/v1/ref2va`；`loading` 表示模型未就绪 |
 | `load_mode` | string | 加载模式：`int8` 或 `bf16` |
 | `gpu` | object \| null | GPU 信息；`torch.cuda.is_available()` 为 `false` 时为 `null` |
 | `gpu.name` | string | GPU 型号 |

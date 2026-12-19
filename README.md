@@ -10,8 +10,9 @@
 | `scripts/prepare_model_diffusers.sh` | 补下 diffusers 需要的仓库根目录组件 |
 | `scripts/run_local.sh` | **源码方式**：不用 Docker，宿主机上用 uv 虚拟环境（`.venv/`）直接启动服务 |
 | `scripts/run_docker.sh` | 不想用 compose 时的一键 build + run 脚本 |
-| `app/server.py` | FastAPI 服务：加载模型，暴露 `/v1/ref2va`、`/healthz` |
-| `docs/` | **接口文档**，一个接口一个文件：[docs/README.md](docs/README.md)（索引）｜[docs/ref2va.md](docs/ref2va.md)（生成视频）｜[docs/files.md](docs/files.md)（下载结果）｜[docs/healthz.md](docs/healthz.md)（健康检查） |
+| `app/server.py` | FastAPI 服务，负责提交任务、查询状态、下载视频和健康检查 |
+| `app/jobs.py` | 单卡任务队列，负责保存任务结果和清理过期文件 |
+| `docs/` | [接口索引](docs/README.md) ｜ [异步任务](docs/jobs.md) ｜ [同步生成](docs/ref2va.md) ｜ [下载结果](docs/files.md) ｜ [健康检查](docs/healthz.md) |
 
 ## 0. 先补下 diffusers 格式的权重（重要）
 
@@ -85,8 +86,9 @@ bash scripts/run_local.sh
 | `PYTHON_BIN` | 自动找 3.13/3.12/3.11 | 指定用哪个 Python 建 venv |
 | `SKIP_INSTALL` | `0` | 设 `1` 跳过依赖安装直接启动 |
 | `OUTPUT_DIR` | `<项目根目录>/outputs` | 生成结果保存目录（`<job_id>.mp4`） |
-| `OUTPUT_TTL_HOURS` | `168` | 结果保留小时数，过期自动清理；`<=0` 不清理 |
-| `PUBLIC_BASE_URL` | 空 | 返回 `url` 的前缀；为空时按请求 `Host` 生成 |
+| `MAX_JOBS` | `8` | 提交中、排队中和执行中的任务总数上限，达到上限后返回 HTTP 429 |
+| `OUTPUT_TTL_HOURS` | `168` | 视频及成功、失败记录的保留小时数，`<=0` 不清理 |
+| `PUBLIC_BASE_URL` | 空 | 查询链接和下载链接的前缀，默认按请求的 `Host` 生成 |
 
 > 如果卡在 `uv python install`（要连 GitHub 下 Python 3.12），给这一步临时挂个代理，或者自己装好 Python 3.11+ 后指定 `PYTHON_BIN=/path/to/python3.12 bash scripts/run_local.sh`。
 > int8 模式权重常驻 host 内存约 75GB，建议内存 >= 96GB（脚本会自检并提示）。
@@ -99,7 +101,7 @@ docker compose up -d --build
 bash scripts/run_docker.sh
 ```
 
-常用环境变量（compose 或 `run_docker.sh` 都认）：
+Docker Compose 常用环境变量
 
 | 变量 | 默认 | 说明 |
 |---|---|---|
@@ -109,8 +111,9 @@ bash scripts/run_docker.sh
 | `MEMORY_RESERVE_MARGIN` | 空 | 传给 `enable_auto_cpu_offload`，比如 `12GB` |
 | `ATTN_BACKEND` | 空 | Hopper 卡可设 `_flash_3_hub`（官方说约快 3 倍） |
 | `HOST_OUTPUT_DIR` | `./outputs` | 宿主机结果目录，挂到容器 `/app/outputs` |
-| `OUTPUT_TTL_HOURS` | `168` | 结果保留小时数，过期自动清理；`<=0` 不清理 |
-| `PUBLIC_BASE_URL` | 空 | 返回 `url` 的前缀；为空时按请求 `Host` 生成 |
+| `MAX_JOBS` | `8` | 提交中、排队中和执行中的任务总数上限，达到上限后返回 HTTP 429 |
+| `OUTPUT_TTL_HOURS` | `168` | 视频及成功、失败记录的保留小时数，`<=0` 不清理 |
+| `PUBLIC_BASE_URL` | 空 | 查询链接和下载链接的前缀，默认按请求的 `Host` 生成 |
 
 首次启动要加载上百 GB 权重：Docker 方式看 `docker logs -f h3-ref2va`，源码方式看 `tail -f run_local.log`，出现 `pipeline ready` 才算好。
 
@@ -118,32 +121,37 @@ bash scripts/run_docker.sh
 
 ## 2. 验证和调用
 
-> 每个接口的完整说明（全部字段、响应、错误码、多参考示例、Python 示例）见 `docs/`：[docs/README.md](docs/README.md) ｜ [docs/ref2va.md](docs/ref2va.md) ｜ [docs/files.md](docs/files.md) ｜ [docs/healthz.md](docs/healthz.md)。下面只是最简示例。
+推荐使用[异步任务](docs/jobs.md)。原有命令只需把提交地址从 `/v1/ref2va` 改成 `/v1/jobs`，表单字段保持原样。[同步接口](docs/ref2va.md)仍然可用，会等到生成结束才返回。
+
+升级已有部署时，请同时更新 `app/server.py` 和 `app/jobs.py`，待当前任务完成后重启服务。保持原来的 `OUTPUT_DIR` 即可用旧视频的 ID 测试查询，无需重新生成。
+
+**1. 提交一次并保存任务 ID**
+
+在放有 `人物.png` 的目录执行。按实际部署修改 `base`。
 
 ```bash
-curl http://127.0.0.1:8000/healthz
+base=http://127.0.0.1:8000
+curl -sS "$base/healthz" -w '\n'
+curl -sS "$base/v1/jobs" \
+  --form-string 'prompt=<Picture 1> 中的人物对着镜头微笑，自然眨眼，镜头缓慢推近。' \
+  -F 'images=@人物.png' -F 'height=1280' -F 'width=736' \
+  -o job.json -w 'HTTP %{http_code}\n' && cat job.json
 ```
 
-生成参考视频（multipart 表单，成功返回 JSON，`url` 为视频下载地址）：
+收到 HTTP 202 后，`job.json` 中有 `job_id` 和查询链接 `status_url`。此时可以关掉终端。每次提交都会创建新任务，提交下一条前请保留上一条的 ID。
+
+**2. 随时查询和下载**
+
+在同一目录运行下列命令，或直接在浏览器打开 `status_url` 并刷新。
 
 ```bash
-curl -sS -X POST http://127.0.0.1:8000/v1/ref2va \
-  --form-string 'prompt=<Picture 1> 中的人物对着镜头微笑，镜头缓慢推近，画面稳定。' \
-  -F 'num_frames=124' \
-  -F 'seed=3101' \
-  -F 'height=544' \
-  -F 'width=960' \
-  -F 'images=@/path/to/reference.png' \
-  -o result.json -w 'HTTP %{http_code}，耗时 %{time_total}s\n'
-
-cat result.json
-# {"job_id":"...","file":"....mp4","url":"http://127.0.0.1:8000/v1/files/....mp4","size_bytes":...,"elapsed_s":...}
-
-url=$(python3 -c 'import json; print(json.load(open("result.json"))["url"])')
-curl -sS -o ref2va.mp4 "$url"
+status_url=$(python3 -c 'import json; print(json.load(open("job.json"))["status_url"])')
+curl -sS "$status_url" | python3 -m json.tool
 ```
 
-> `prompt` 用 `--form-string` 而不是 `-F`：prompt 以 `<Picture 1>` 开头，curl 的 `-F` 遇到 `<` 开头的值会当成“从本地文件读内容”，报 `curl: (26) ...`，请求发不出去。其它字段照常用 `-F`。
+`queued` 显示排队位置，`running` 显示当前阶段和耗时，`failed` 时查看 `error`。看到 `succeeded` 时，打开返回的 `url` 即可播放，或按[下载示例](docs/jobs.md#3-下载视频)保存 MP4。
+
+> `prompt` 以 `<Picture 1>` 开头时，请用 `--form-string` 发送原文。`curl -F` 会把开头的 `<` 当成读取文件的标志。
 
 字段速览：
 
@@ -154,6 +162,12 @@ curl -sS -o ref2va.mp4 "$url"
 - 结果文件保存在 `OUTPUT_DIR`（默认 `./outputs/<job_id>.mp4`），默认保留 168 小时，通过 `GET /v1/files/{filename}` 下载
 
 服务启动后也可以直接打开 `http://127.0.0.1:8000/docs` 用 Swagger UI 试接口。
+
+在项目根目录运行以下测试可验证提交、排队、重启恢复和下载。测试使用模拟生成器，无需 GPU 或模型权重。
+
+```bash
+uv run --python 3.12 --with fastapi --with python-multipart --with httpx2 python -m unittest discover -s tests -v
+```
 
 ## 3. 显存怎么选 LOAD_MODE
 
@@ -180,6 +194,6 @@ bash scripts/run_docker.sh
 - 启动日志里 torchao 的 `Failed to load ... _C_mxfp8 / _C_cutlass_90a` 警告只是 torchao 的可选 GPU kernel（Blackwell mxfp8、SM90 CUTLASS）没加载，int8 weight-only 用不到，可以忽略。
 
 - 这是 diffusers 的参考实现，没有 SGLang 的 Ulysses 多卡并行、在线 FP8、稀疏注意力、Cache-DiT 等优化，一条几分钟属于正常。
-- 服务里用一把锁把生成串行化（单卡同时只跑一个请求）；要并发就起多个实例。
+- 异步与同步任务共用一个队列，按入队顺序逐个执行。每个 `OUTPUT_DIR` 只运行一个服务进程。重启后保留已完成的任务记录，中断的任务会标记为失败，需重新提交。
 - 如果 `from diffusers import ModularPipeline` 报错，说明环境里的 diffusers 太旧——Dockerfile / run_local.sh 装的都是 diffusers>=0.43；Docker 方式重新 build，源码方式 `rm -rf .venv` 后重跑即可。
 - 参考来源：Hugging Face 模型卡 `MiniMaxAI/MiniMax-H3`、diffusers 的 MiniMax-H3 文档（`ModularPipeline` / Ref2VA 示例 / 显存配方）。
