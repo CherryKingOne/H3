@@ -11,6 +11,7 @@
 | `scripts/run_local.sh` | **源码方式**：不用 Docker，宿主机上用 uv 虚拟环境（`.venv/`）直接启动服务 |
 | `scripts/run_docker.sh` | 不想用 compose 时的一键 build + run 脚本 |
 | `app/server.py` | FastAPI 服务：加载模型，暴露 `/v1/ref2va`、`/healthz` |
+| `docs/` | **接口文档**，一个接口一个文件：[docs/README.md](docs/README.md)（索引）｜[docs/ref2va.md](docs/ref2va.md)（生成视频）｜[docs/healthz.md](docs/healthz.md)（健康检查） |
 
 ## 0. 先补下 diffusers 格式的权重（重要）
 
@@ -111,6 +112,8 @@ bash scripts/run_docker.sh
 
 ## 2. 验证和调用
 
+> 每个接口的完整说明（全部字段、响应、错误码、多参考示例、Python 示例）见 `docs/`：[docs/README.md](docs/README.md) ｜ [docs/ref2va.md](docs/ref2va.md) ｜ [docs/healthz.md](docs/healthz.md)。下面只是最简示例。
+
 ```bash
 curl http://127.0.0.1:8000/healthz
 ```
@@ -118,21 +121,24 @@ curl http://127.0.0.1:8000/healthz
 生成参考视频（multipart 表单，返回 mp4）：
 
 ```bash
-curl -X POST http://127.0.0.1:8000/v1/ref2va \
-  -F 'prompt=Use <Picture 1> as the visual subject and <Audio 1> as the sound reference, with coherent natural motion.' \
+curl -sS -X POST http://127.0.0.1:8000/v1/ref2va \
+  -F 'prompt=<Picture 1> 中的人物对着镜头微笑，镜头缓慢推近，画面稳定。' \
   -F 'num_frames=124' \
   -F 'seed=3101' \
+  -F 'height=544' \
+  -F 'width=960' \
   -F 'images=@/path/to/reference.png' \
-  -F 'audios=@/path/to/reference.mp3' \
-  -o ref2va.mp4
+  -o ref2va.mp4 -w 'HTTP %{http_code}，耗时 %{time_total}s\n'
 ```
 
-字段说明：
+字段速览：
 
-- `prompt`（必填）：用 `<Picture 1>`、`<Video 1>`、`<Audio 1>` 引用上传的参考素材，按同模态从 1 开始编号
-- `images` / `videos` / `audios`：可各传多个（同名字段多次 `-F`）；上限 9 图 / 3 视频 / 3 音频 / 共 12 个；视频、音频每段 2–15 秒
-- `num_frames`：必填，`124` ≈ 5 秒@24fps，整体时长要落在 5–15 秒
-- `seed`，可选 `height` / `width`（32 的倍数；不传用默认 768 短边）
+- `prompt`（必填）：用 `<Picture 1>`、`<Video 1>`、`<Audio 1>` 引用上传的参考素材，按同模态上传顺序从 1 开始编号
+- `images` / `videos` / `audios`：可各传多个（同名字段多次 `-F`）；官方上限 9 图 / 3 视频 / 3 音频 / 共 12 个；视频、音频每段建议 2–15 秒
+- `num_frames`：默认 `124` ≈ 5 秒@24fps，整体时长要落在 5–15 秒
+- `seed`，可选 `height` / `width`（32 的倍数，要么都传要么都不传；不传用默认 768 短边画布）
+
+服务启动后也可以直接打开 `http://127.0.0.1:8000/docs` 用 Swagger UI 试接口。
 
 ## 3. 显存怎么选 LOAD_MODE
 
