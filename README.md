@@ -8,6 +8,7 @@
 | `requirements.txt` | Python 依赖（torch 在 Dockerfile 里单独用 cu128 源安装） |
 | `docker-compose.yml` | 推荐启动方式：挂载模型目录、开 GPU、环境变量 |
 | `scripts/prepare_model_diffusers.sh` | 补下 diffusers 需要的仓库根目录组件 |
+| `scripts/run_local.sh` | **源码方式**：不用 Docker，宿主机上用 uv 虚拟环境（`.venv/`）直接启动服务 |
 | `scripts/run_docker.sh` | 不想用 compose 时的一键 build + run 脚本 |
 | `app/server.py` | FastAPI 服务：加载模型，暴露 `/v1/ref2va`、`/healthz` |
 
@@ -47,12 +48,48 @@ hf download MiniMaxAI/MiniMax-H3 \
 
 - 国内网络可以先 `export HF_ENDPOINT=https://hf-mirror.com`。
 - 没装 `hf` 也没关系：脚本会自动回退到 `uvx --from huggingface_hub hf`（有 uv 即可）。
-- BF16 下 `transformer_ref` 约 61.7GB、`text_encoder`（Qwen3-VL）约 62.1GB，加上 VAE 等，额外要预留约 130GB 磁盘。
+- 这套组件实际是 61 个文件、约 144 GB（`transformer_ref` 66.3GB + `text_encoder` 66.7GB + `vae` 10.4GB + `audio_vae` 0.6GB + 其他小文件），磁盘额外预留 150GB 左右。
+- 下载进度条里的 `Reconstructing (incomplete total...)` 是“写盘字节”进度，`incomplete total` 表示总数还会随文件开下继续变大，最终以 144GB 为准，不是还在走 Xet。
 
 ## 1. 启动（在 H3 目录下）
 
+两种方式二选一。**建议先用源码方式把模型跑通**（排查依赖/显存/加载问题更直接），没问题再上 Docker。
+
+### 方式 A：源码直接跑（不用 Docker，推荐先试）
+
+宿主机需要有 NVIDIA 驱动（支持 CUDA 12.8，驱动 >= 570）。Python 依赖用 uv 装在仓库目录下的 `.venv/` 里，不动系统 Python：
+
 ```bash
-cd H3
+cd /data/docker/H3
+git pull
+bash scripts/run_local.sh
+```
+
+首次运行会自动：没 uv 就用清华镜像 `pip install uv` → 用 Python 3.12 建 `.venv`（系统只有 3.10 时由 uv 自动下载 Python 3.12；diffusers>=0.43 要求 Python >= 3.11）→ `uv pip install --torch-backend=cu128 torch torchvision` → 装 `requirements.txt` → 启动 uvicorn。
+
+- 只装环境不启动：`bash scripts/run_local.sh --install-only`
+- 依赖已经装好、直接启动：`SKIP_INSTALL=1 bash scripts/run_local.sh`
+- 依赖要重装（比如改了 requirements.txt）：`rm -rf .venv` 再跑
+- 后台跑：`nohup bash scripts/run_local.sh > run_local.log 2>&1 &`，看日志 `tail -f run_local.log`
+- 日志出现 `pipeline ready` 才算加载好；`curl http://127.0.0.1:8000/healthz` 返回 `"status":"ok"` 即可调用（接口用法和 Docker 方式完全一样，见第 2 节）。
+
+源码方式认这些环境变量：
+
+| 变量 | 默认 | 说明 |
+|---|---|---|
+| `MODEL_PATH` | `/data/MINIMAX-H3/models/MiniMax-H3` | 宿主机模型目录（直接读，不挂载） |
+| `LOAD_MODE` | `int8` | `int8`（默认，48GB 卡）或 `bf16`（80GB 卡） |
+| `PORT` / `HOST` | `8000` / `0.0.0.0` | 监听地址 |
+| `ATTN_BACKEND` | 空 | Hopper 卡可设 `_flash_3_hub` |
+| `PYTHON_BIN` | 自动找 3.13/3.12/3.11 | 指定用哪个 Python 建 venv |
+| `SKIP_INSTALL` | `0` | 设 `1` 跳过依赖安装直接启动 |
+
+> 如果卡在 `uv python install`（要连 GitHub 下 Python 3.12），给这一步临时挂个代理，或者自己装好 Python 3.11+ 后指定 `PYTHON_BIN=/path/to/python3.12 bash scripts/run_local.sh`。
+> int8 模式权重常驻 host 内存约 75GB，建议内存 >= 96GB（脚本会自检并提示）。
+
+### 方式 B：Docker（compose 或脚本）
+
+```bash
 docker compose up -d --build
 # 或者
 bash scripts/run_docker.sh
@@ -68,9 +105,9 @@ bash scripts/run_docker.sh
 | `MEMORY_RESERVE_MARGIN` | 空 | 传给 `enable_auto_cpu_offload`，比如 `12GB` |
 | `ATTN_BACKEND` | 空 | Hopper 卡可设 `_flash_3_hub`（官方说约快 3 倍） |
 
-首次启动要加载上百 GB 权重，`docker logs -f h3-ref2va` 看到 `pipeline ready` 才算好。
+首次启动要加载上百 GB 权重：Docker 方式看 `docker logs -f h3-ref2va`，源码方式看 `tail -f run_local.log`，出现 `pipeline ready` 才算好。
 
-依赖安装说明：镜像里统一用 **uv** 装包——uv 本体和普通包走清华 PyPI 镜像（`UV_DEFAULT_INDEX=https://pypi.tuna.tsinghua.edu.cn/simple`），torch 用 `uv pip install --torch-backend=cu128` 走 PyTorch 官方 cu128 源；diffusers 用 0.43+ 稳定版（已自带 MiniMax-H3 的 ModularPipeline），不需要再从 GitHub 装。
+依赖安装说明（Docker 和源码方式同一套）：统一用 **uv** 装包——uv 本体和普通包走清华 PyPI 镜像（`UV_DEFAULT_INDEX=https://pypi.tuna.tsinghua.edu.cn/simple`），torch 用 `uv pip install --torch-backend=cu128` 走 PyTorch 官方 cu128 源；diffusers 用 0.43+ 稳定版（已自带 MiniMax-H3 的 ModularPipeline），不需要再从 GitHub 装。
 
 ## 2. 验证和调用
 
@@ -120,5 +157,5 @@ bash scripts/run_docker.sh
 
 - 这是 diffusers 的参考实现，没有 SGLang 的 Ulysses 多卡并行、在线 FP8、稀疏注意力、Cache-DiT 等优化，一条几分钟属于正常。
 - 服务里用一把锁把生成串行化（单卡同时只跑一个请求）；要并发就起多个实例。
-- 如果 `from diffusers import ModularPipeline` 报错，说明环境里的 diffusers 太旧——Dockerfile 装的是 diffusers>=0.43，重新 build 即可。
+- 如果 `from diffusers import ModularPipeline` 报错，说明环境里的 diffusers 太旧——Dockerfile / run_local.sh 装的都是 diffusers>=0.43；Docker 方式重新 build，源码方式 `rm -rf .venv` 后重跑即可。
 - 参考来源：Hugging Face 模型卡 `MiniMaxAI/MiniMax-H3`、diffusers 的 MiniMax-H3 文档（`ModularPipeline` / Ref2VA 示例 / 显存配方）。
