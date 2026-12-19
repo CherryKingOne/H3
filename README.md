@@ -11,7 +11,7 @@
 | `scripts/run_local.sh` | **源码方式**：不用 Docker，宿主机上用 uv 虚拟环境（`.venv/`）直接启动服务 |
 | `scripts/run_docker.sh` | 不想用 compose 时的一键 build + run 脚本 |
 | `app/server.py` | FastAPI 服务：加载模型，暴露 `/v1/ref2va`、`/healthz` |
-| `docs/` | **接口文档**，一个接口一个文件：[docs/README.md](docs/README.md)（索引）｜[docs/ref2va.md](docs/ref2va.md)（生成视频）｜[docs/healthz.md](docs/healthz.md)（健康检查） |
+| `docs/` | **接口文档**，一个接口一个文件：[docs/README.md](docs/README.md)（索引）｜[docs/ref2va.md](docs/ref2va.md)（生成视频）｜[docs/files.md](docs/files.md)（下载结果）｜[docs/healthz.md](docs/healthz.md)（健康检查） |
 
 ## 0. 先补下 diffusers 格式的权重（重要）
 
@@ -84,6 +84,9 @@ bash scripts/run_local.sh
 | `ATTN_BACKEND` | 空 | Hopper 卡可设 `_flash_3_hub` |
 | `PYTHON_BIN` | 自动找 3.13/3.12/3.11 | 指定用哪个 Python 建 venv |
 | `SKIP_INSTALL` | `0` | 设 `1` 跳过依赖安装直接启动 |
+| `OUTPUT_DIR` | `<项目根目录>/outputs` | 生成结果保存目录（`<job_id>.mp4`） |
+| `OUTPUT_TTL_HOURS` | `168` | 结果保留小时数，过期自动清理；`<=0` 不清理 |
+| `PUBLIC_BASE_URL` | 空 | 返回 `url` 的前缀；为空时按请求 `Host` 生成 |
 
 > 如果卡在 `uv python install`（要连 GitHub 下 Python 3.12），给这一步临时挂个代理，或者自己装好 Python 3.11+ 后指定 `PYTHON_BIN=/path/to/python3.12 bash scripts/run_local.sh`。
 > int8 模式权重常驻 host 内存约 75GB，建议内存 >= 96GB（脚本会自检并提示）。
@@ -105,6 +108,9 @@ bash scripts/run_docker.sh
 | `LOAD_MODE` | `int8` | `int8`（默认，48GB 卡）或 `bf16`（80GB 卡），见下面显存表 |
 | `MEMORY_RESERVE_MARGIN` | 空 | 传给 `enable_auto_cpu_offload`，比如 `12GB` |
 | `ATTN_BACKEND` | 空 | Hopper 卡可设 `_flash_3_hub`（官方说约快 3 倍） |
+| `HOST_OUTPUT_DIR` | `./outputs` | 宿主机结果目录，挂到容器 `/app/outputs` |
+| `OUTPUT_TTL_HOURS` | `168` | 结果保留小时数，过期自动清理；`<=0` 不清理 |
+| `PUBLIC_BASE_URL` | 空 | 返回 `url` 的前缀；为空时按请求 `Host` 生成 |
 
 首次启动要加载上百 GB 权重：Docker 方式看 `docker logs -f h3-ref2va`，源码方式看 `tail -f run_local.log`，出现 `pipeline ready` 才算好。
 
@@ -112,13 +118,13 @@ bash scripts/run_docker.sh
 
 ## 2. 验证和调用
 
-> 每个接口的完整说明（全部字段、响应、错误码、多参考示例、Python 示例）见 `docs/`：[docs/README.md](docs/README.md) ｜ [docs/ref2va.md](docs/ref2va.md) ｜ [docs/healthz.md](docs/healthz.md)。下面只是最简示例。
+> 每个接口的完整说明（全部字段、响应、错误码、多参考示例、Python 示例）见 `docs/`：[docs/README.md](docs/README.md) ｜ [docs/ref2va.md](docs/ref2va.md) ｜ [docs/files.md](docs/files.md) ｜ [docs/healthz.md](docs/healthz.md)。下面只是最简示例。
 
 ```bash
 curl http://127.0.0.1:8000/healthz
 ```
 
-生成参考视频（multipart 表单，返回 mp4）：
+生成参考视频（multipart 表单，成功返回 JSON，`url` 为视频下载地址）：
 
 ```bash
 curl -sS -X POST http://127.0.0.1:8000/v1/ref2va \
@@ -128,7 +134,13 @@ curl -sS -X POST http://127.0.0.1:8000/v1/ref2va \
   -F 'height=544' \
   -F 'width=960' \
   -F 'images=@/path/to/reference.png' \
-  -o ref2va.mp4 -w 'HTTP %{http_code}，耗时 %{time_total}s\n'
+  -o result.json -w 'HTTP %{http_code}，耗时 %{time_total}s\n'
+
+cat result.json
+# {"job_id":"...","file":"....mp4","url":"http://127.0.0.1:8000/v1/files/....mp4","size_bytes":...,"elapsed_s":...}
+
+url=$(python3 -c 'import json; print(json.load(open("result.json"))["url"])')
+curl -sS -o ref2va.mp4 "$url"
 ```
 
 > `prompt` 用 `--form-string` 而不是 `-F`：prompt 以 `<Picture 1>` 开头，curl 的 `-F` 遇到 `<` 开头的值会当成“从本地文件读内容”，报 `curl: (26) ...`，请求发不出去。其它字段照常用 `-F`。
@@ -139,6 +151,7 @@ curl -sS -X POST http://127.0.0.1:8000/v1/ref2va \
 - `images` / `videos` / `audios`：可各传多个（同名字段多次 `-F`）；官方上限 9 图 / 3 视频 / 3 音频 / 共 12 个；视频、音频每段建议 2–15 秒
 - `num_frames`：默认 `124` ≈ 5 秒@24fps，整体时长要落在 5–15 秒
 - `seed`，可选 `height` / `width`（32 的倍数，要么都传要么都不传；不传用默认 768 短边画布）
+- 结果文件保存在 `OUTPUT_DIR`（默认 `./outputs/<job_id>.mp4`），默认保留 168 小时，通过 `GET /v1/files/{filename}` 下载
 
 服务启动后也可以直接打开 `http://127.0.0.1:8000/docs` 用 Swagger UI 试接口。
 

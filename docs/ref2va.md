@@ -1,6 +1,6 @@
 # POST /v1/ref2va
 
-上传参考图 / 视频 / 音频，调用 MiniMax-H3 `ref2va` 工作流生成一条带音轨的视频（MP4）。同步接口：请求保持连接直到生成完成，直接返回视频文件。
+上传参考图 / 视频 / 音频，调用 MiniMax-H3 `ref2va` 工作流生成一条带音轨的视频（MP4）。同步接口：生成完成后返回 JSON，其中 `url` 指向生成视频的下载 / 播放地址（`GET /v1/files/{filename}`）。
 
 ## 1. 接口概述
 
@@ -9,7 +9,7 @@
 | 方法 | `POST` |
 | 路径 | `/v1/ref2va` |
 | 请求类型 | `multipart/form-data` |
-| 成功响应 | `200 OK`，`video/mp4` 二进制文件（24 fps，带音轨） |
+| 成功响应 | `200 OK`，`application/json`，含 `job_id`、`file`、`url`、`size_bytes`、`elapsed_s` |
 | 鉴权 | 无 |
 | 并发 | 单卡串行执行，后到请求排队等待 |
 
@@ -75,7 +75,7 @@
 
 | 状态码 | 含义 | 响应 `Content-Type` |
 | --- | --- | --- |
-| `200` | 生成成功，响应体为 MP4 文件 | `video/mp4` |
+| `200` | 生成成功，返回结果 JSON | `application/json` |
 | `400` | 业务参数错误 | `application/json` |
 | `422` | 请求字段校验失败（FastAPI） | `application/json` |
 | `500` | 生成过程异常 | `application/json` |
@@ -83,15 +83,27 @@
 
 ### 3.2 成功响应（200 OK）
 
-响应头：
+响应字段：
 
-| 响应头 | 示例值 | 说明 |
+| 字段 | 类型 | 说明 |
 | --- | --- | --- |
-| `Content-Type` | `video/mp4` | 响应体为 MP4 视频文件 |
-| `Content-Disposition` | `attachment; filename="7c1f0b8e4a5d4d0f9a2b3c4d5e6f7a8b.mp4"` | `<job>` 为 32 位十六进制任务 ID（`uuid4().hex`），可作为保存文件名 |
-| `Content-Length` | `6830000` | 视频文件字节数，随分辨率与帧数变化 |
+| `job_id` | string | 任务 ID，32 位小写十六进制（`uuid4().hex`） |
+| `file` | string | 输出文件名，`<job_id>.mp4` |
+| `url` | string | 视频下载 / 播放 URL，默认由请求的 `Host` 拼接，形如 `http://<host>:8000/v1/files/<job_id>.mp4`；设置 `PUBLIC_BASE_URL` 时使用该前缀 |
+| `size_bytes` | integer | MP4 文件大小（字节） |
+| `elapsed_s` | number | 服务端生成耗时（秒，不含排队时间） |
 
-响应体：MP4 二进制数据（24 fps，带音轨），不是 JSON。
+响应示例：
+
+```json
+{
+  "job_id": "7c1f0b8e4a5d4d0f9a2b3c4d5e6f7a8b",
+  "file": "7c1f0b8e4a5d4d0f9a2b3c4d5e6f7a8b.mp4",
+  "url": "http://127.0.0.1:8000/v1/files/7c1f0b8e4a5d4d0f9a2b3c4d5e6f7a8b.mp4",
+  "size_bytes": 6830000,
+  "elapsed_s": 1932.4
+}
+```
 
 原始 HTTP 响应示例：
 
@@ -99,14 +111,13 @@
 HTTP/1.1 200 OK
 date: Sat, 19 Dec 2026 04:05:12 GMT
 server: uvicorn
-content-type: video/mp4
-content-disposition: attachment; filename="7c1f0b8e4a5d4d0f9a2b3c4d5e6f7a8b.mp4"
-content-length: 6830000
+content-type: application/json
+content-length: 214
 
-<MP4 二进制数据>
+{"job_id":"7c1f0b8e4a5d4d0f9a2b3c4d5e6f7a8b","file":"7c1f0b8e4a5d4d0f9a2b3c4d5e6f7a8b.mp4","url":"http://127.0.0.1:8000/v1/files/7c1f0b8e4a5d4d0f9a2b3c4d5e6f7a8b.mp4","size_bytes":6830000,"elapsed_s":1932.4}
 ```
 
-保存后可用 `file out.mp4` 校验，正常应显示 `ISO Media` 或 `MP4`。
+拿到 `url` 后通过 `GET /v1/files/{filename}` 下载或播放视频，详见 [files.md](./files.md)。
 
 ### 3.3 错误响应
 
@@ -138,8 +149,6 @@ content-length: 6830000
 }
 ```
 
-> 使用 `curl -o out.mp4` 时，错误响应 JSON 也会写入 `out.mp4`。请用 `-w '%{http_code}'` 判断状态码，非 200 时用 `cat out.mp4` 查看报错内容。
-
 ## 4. 调用示例
 
 ### 4.1 curl：单张参考图（最少参数）
@@ -150,11 +159,28 @@ content-length: 6830000
 curl -sS -X POST http://127.0.0.1:8000/v1/ref2va \
   --form-string 'prompt=<Picture 1> 中的人物对着镜头微笑，自然眨眼，镜头缓慢推近，画面稳定。' \
   -F 'images=@/path/to/ref.png' \
-  -o out.mp4 \
+  -o result.json \
   -w 'HTTP %{http_code}，耗时 %{time_total}s\n'
+
+# 查看结果 JSON
+cat result.json
 ```
 
-竖版 9:16（736 × 1280）示例：
+生成成功后，`result.json` 形如：
+
+```json
+{"job_id":"7c1f0b8e4a5d4d0f9a2b3c4d5e6f7a8b","file":"7c1f0b8e4a5d4d0f9a2b3c4d5e6f7a8b.mp4","url":"http://127.0.0.1:8000/v1/files/7c1f0b8e4a5d4d0f9a2b3c4d5e6f7a8b.mp4","size_bytes":6830000,"elapsed_s":1932.4}
+```
+
+用返回的 `url` 下载视频：
+
+```bash
+url=$(python3 -c 'import json; print(json.load(open("result.json"))["url"])')
+curl -sS -o out.mp4 "$url"
+file out.mp4   # 应显示 ISO Media / MP4
+```
+
+### 4.2 curl：竖版 9:16（736 × 1280）
 
 ```bash
 curl -sS -X POST http://117.50.191.82:8000/v1/ref2va \
@@ -162,11 +188,15 @@ curl -sS -X POST http://117.50.191.82:8000/v1/ref2va \
   -F 'images=@人物.png' \
   -F 'height=1280' \
   -F 'width=736' \
-  -o ref2va_9x16.mp4 \
+  -o result.json \
   -w 'HTTP %{http_code}，耗时 %{time_total}s\n'
+
+cat result.json
+url=$(python3 -c 'import json; print(json.load(open("result.json"))["url"])')
+curl -sS -o ref2va_9x16.mp4 "$url"
 ```
 
-### 4.2 curl：多模态参考 + 指定时长、分辨率、seed
+### 4.3 curl：多模态参考 + 指定时长、分辨率、seed
 
 ```bash
 curl -sS -X POST http://127.0.0.1:8000/v1/ref2va \
@@ -179,13 +209,13 @@ curl -sS -X POST http://127.0.0.1:8000/v1/ref2va \
   -F 'images=@ref2.jpg' \
   -F 'videos=@motion.mp4' \
   -F 'audios=@voice.wav' \
-  -o out.mp4 \
+  -o result.json \
   -w 'HTTP %{http_code}，耗时 %{time_total}s\n'
 ```
 
 编号对应关系：`ref.png` → `<Picture 1>`，`ref2.jpg` → `<Picture 2>`，`motion.mp4` → `<Video 1>`，`voice.wav` → `<Audio 1>`。
 
-### 4.3 外网调用与 SSH 隧道
+### 4.4 外网调用与 SSH 隧道
 
 - 外网直连：将 `http://127.0.0.1:8000` 替换为 `http://117.50.191.82:8000`（需放行 TCP 8000），`images=@` 使用本地文件路径。
 - SSH 隧道（不暴露公网端口）：
@@ -195,7 +225,7 @@ ssh -N -L 8000:127.0.0.1:8000 root@117.50.191.82
 # 另一个终端中照常访问 http://127.0.0.1:8000
 ```
 
-### 4.4 Python（requests）
+### 4.5 Python（requests）
 
 ```python
 import requests
@@ -212,32 +242,38 @@ with open("ref.png", "rb") as img:
             "width": "960",
         },
         files=[("images", ("ref.png", img, "image/png"))],
-        timeout=(10, 3600),  # 连接 10 秒，读取最长 1 小时
+        timeout=(10, 3600),  # 连接 10 秒，生成读取最长 1 小时
     )
 
-print(r.status_code)
-if r.status_code == 200:
-    with open("out.mp4", "wb") as f:
-        f.write(r.content)
-else:
-    print(r.text)
+if r.status_code != 200:
+    raise RuntimeError(f"HTTP {r.status_code}: {r.text}")
+
+info = r.json()
+print(info)
+
+video = requests.get(info["url"], timeout=(10, 300))
+video.raise_for_status()
+with open("out.mp4", "wb") as f:
+    f.write(video.content)
 ```
 
 多张参考图在 `files` 中追加多个 `("images", (文件名, 文件对象, MIME))` 元组。
 
-### 4.5 curl 错误检查
+### 4.6 curl 错误检查
 
 ```bash
-code=$(curl -sS -o out.mp4 -w '%{http_code}' -X POST http://127.0.0.1:8000/v1/ref2va \
+code=$(curl -sS -o result.json -w '%{http_code}' -X POST http://127.0.0.1:8000/v1/ref2va \
   --form-string 'prompt=<Picture 1> 微笑着眨眼' \
   -F 'images=@ref.png')
-[ "$code" = "200" ] || { echo "HTTP $code"; cat out.mp4; echo; }
+if [ "$code" != "200" ]; then echo "HTTP $code"; cat result.json; echo; fi
 ```
 
 ## 5. 服务端行为与调用建议
 
-- **串行执行**：生成阶段由全局互斥锁保护，同一时间只处理一个请求；排队期间不返回进度。客户端读取超时应设长（`curl` 默认不限时；`requests` 建议 3600 秒）。
-- **耗时**：与画布面积、帧数正相关。实测 48 GB RTX 4090、int8 模式、默认画布、124 帧约 32 分钟；官方说明 960 × 544 每步约比 1344 × 768 快 2.3 倍。建议先以单张图 + `num_frames=124` + `height=544` + `width=960` 跑通链路，再增加参考素材和分辨率。
-- **临时文件**：上传素材与输出文件存放在服务端 `/tmp/h3_<job>_*`，响应发送完成后自动删除；服务端不归档结果，请通过 HTTP 响应保存。需保证 `/tmp` 空间足够容纳参考素材与输出文件。
+- **结果持久化**：生成完成后 MP4 从临时目录移动到 `OUTPUT_DIR`（默认 `<项目根目录>/outputs/<job_id>.mp4`），返回的 `url` 可立即下载；超过 `OUTPUT_TTL_HOURS`（默认 168 小时）的文件在服务启动或后续生成请求时自动清理，`OUTPUT_TTL_HOURS<=0` 关闭清理。
+- **URL 前缀**：默认按请求的 `Host` 生成；若通过反向代理访问或需要固定外网地址，设置环境变量 `PUBLIC_BASE_URL`（如 `http://117.50.191.82:8000`）。
+- **串行执行**：生成阶段由全局互斥锁保护，同一时间只处理一个请求；`elapsed_s` 只计生成耗时（`pipe()` 推理 + 编码），不含排队等待。客户端读取超时应设长（`curl` 默认不限时；`requests` 建议 3600 秒）。
+- **耗时参考**：与画布面积、帧数正相关。实测 48 GB RTX 4090、int8 模式、默认画布、124 帧约 32 分钟；官方说明 960 × 544 每步约比 1344 × 768 快 2.3 倍。建议先以单张图 + `num_frames=124` + `height=544` + `width=960` 跑通链路，再增加参考素材和分辨率。
+- **临时文件**：上传素材与中间输出位于服务端 `/tmp/h3_<job>_*`，生成结束后自动删除；需保证 `/tmp` 空间足够容纳参考素材与输出文件。
 - **结果复现**：固定 `seed`，保持参考素材内容、上传顺序和全部参数一致，可复现结果。
 - **排错**：`500` 的详细 traceback 仅记录在服务端日志（`run_local.log`），客户端只收到一行 `detail`。

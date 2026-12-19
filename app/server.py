@@ -6,32 +6,71 @@
 
 接口：
   GET  /healthz
-  POST /v1/ref2va   multipart/form-data: prompt, num_frames, seed, images[], videos[], audios[]
+  POST /v1/ref2va          multipart/form-data：prompt, num_frames, seed, height, width, images[], videos[], audios[]
+                           成功返回 JSON（含生成结果的下载 URL）
+  GET  /v1/files/{name}    下载 / 播放生成结果（MP4）
+
+生成结果持久化到 OUTPUT_DIR（默认 <项目根目录>/outputs），超过 OUTPUT_TTL_HOURS 自动清理。
 """
 import logging
 import os
+import re
 import shutil
 import tempfile
 import threading
+import time
 import uuid
 from contextlib import asynccontextmanager
 from typing import Optional
 
 import torch
-from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse
-from starlette.background import BackgroundTask
+from pydantic import BaseModel, Field
 
 logging.basicConfig(level=logging.INFO, format="[h3] %(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("h3")
 
+ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 MODEL_PATH = os.environ.get("MODEL_PATH", "/models/MiniMax-H3")
 LOAD_MODE = os.environ.get("LOAD_MODE", "int8").lower()
 DEVICE = os.environ.get("DEVICE", "cuda")
 WORKFLOW = "ref2va"
 FPS = 24
 
+OUTPUT_DIR = os.path.abspath(os.environ.get("OUTPUT_DIR", os.path.join(ROOT_DIR, "outputs")))
+OUTPUT_TTL_HOURS = float(os.environ.get("OUTPUT_TTL_HOURS", "168"))  # <=0 表示不清理
+PUBLIC_BASE_URL = os.environ.get("PUBLIC_BASE_URL", "").rstrip("/")  # 为空时按请求的 Host 生成 URL
+FILE_NAME_RE = re.compile(r"^[0-9a-f]{32}\.mp4$")
+
 _state = {"pipe": None, "lock": threading.Lock()}
+
+
+class Ref2vaResponse(BaseModel):
+    job_id: str = Field(description="任务 ID，32 位十六进制")
+    file: str = Field(description="输出文件名：<job_id>.mp4")
+    url: str = Field(description="视频下载 / 播放 URL")
+    size_bytes: int = Field(description="MP4 文件大小（字节）")
+    elapsed_s: float = Field(description="服务端生成耗时（秒，不含排队）")
+
+
+def _cleanup_old_outputs() -> int:
+    """删除 OUTPUT_DIR 下超过 OUTPUT_TTL_HOURS 的 mp4 文件，返回删除数量。"""
+    if OUTPUT_TTL_HOURS <= 0 or not os.path.isdir(OUTPUT_DIR):
+        return 0
+    cutoff = time.time() - OUTPUT_TTL_HOURS * 3600
+    removed = 0
+    for name in os.listdir(OUTPUT_DIR):
+        if not FILE_NAME_RE.match(name):
+            continue
+        path = os.path.join(OUTPUT_DIR, name)
+        try:
+            if os.path.isfile(path) and os.path.getmtime(path) < cutoff:
+                os.remove(path)
+                removed += 1
+        except OSError:
+            log.warning("清理过期输出失败：%s", path, exc_info=True)
+    return removed
 
 
 def _build_pipe():
@@ -114,16 +153,23 @@ def _build_pipe():
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    os.makedirs(OUTPUT_DIR, exist_ok=True)
+    removed = _cleanup_old_outputs()
+    if removed:
+        log.info("cleaned %d expired output file(s) in %s", removed, OUTPUT_DIR)
     log.info("loading MiniMax-H3 (mode=%s, workflow=%s) from %s", LOAD_MODE, WORKFLOW, MODEL_PATH)
     _state["pipe"] = _build_pipe()
-    log.info("pipeline ready")
+    log.info("pipeline ready (outputs -> %s)", OUTPUT_DIR)
     yield
     _state["pipe"] = None
 
 
 app = FastAPI(
     title="MiniMax-H3 Ref2VA (diffusers)",
-    description="MiniMax-H3 ref2va 工作流（diffusers ModularPipeline + FastAPI）：上传参考图 / 视频 / 音频，生成带音轨的 MP4 视频。详细字段说明见仓库 docs/ref2va.md、docs/healthz.md。",
+    description=(
+        "MiniMax-H3 ref2va 工作流（diffusers ModularPipeline + FastAPI）：上传参考图 / 视频 / 音频，"
+        "生成带音轨的 MP4 视频并返回 JSON（含下载 URL）。详细说明见仓库 docs/ref2va.md、docs/files.md、docs/healthz.md。"
+    ),
     lifespan=lifespan,
 )
 
@@ -161,21 +207,19 @@ def healthz():
 @app.post(
     "/v1/ref2va",
     summary="参考素材生成视频（Ref2VA）",
-    # 成功响应是 MP4 文件二进制而不是 JSON：用 FileResponse 作 response_class，Swagger 的 200 就只显示 video/mp4，不会再带一个空的 application/json
-    response_class=FileResponse,
+    response_model=Ref2vaResponse,
     responses={
         200: {
-            "description": "生成成功：带音轨的 MP4 视频二进制（24fps）。用 curl -o out.mp4 保存。",
+            "description": "生成成功：返回 JSON，`url` 为生成视频的下载 / 播放地址",
             "content": {
-                "video/mp4": {
-                    "schema": {"type": "string", "format": "binary"},
-                    "example": "<二进制 MP4 数据：文件头含 ftyp，24fps，带音轨>",
-                }
-            },
-            "headers": {
-                "Content-Disposition": {
-                    "description": 'attachment; filename="<job>.mp4"，<job> 为 32 位随机十六进制任务号',
-                    "schema": {"type": "string"},
+                "application/json": {
+                    "example": {
+                        "job_id": "7c1f0b8e4a5d4d0f9a2b3c4d5e6f7a8b",
+                        "file": "7c1f0b8e4a5d4d0f9a2b3c4d5e6f7a8b.mp4",
+                        "url": "http://127.0.0.1:8000/v1/files/7c1f0b8e4a5d4d0f9a2b3c4d5e6f7a8b.mp4",
+                        "size_bytes": 6830000,
+                        "elapsed_s": 1932.4,
+                    }
                 }
             },
         },
@@ -219,6 +263,7 @@ def healthz():
     },
 )
 def ref2va(
+    request: Request,
     prompt: str = Form(...),
     num_frames: int = Form(124),
     seed: int = Form(0),
@@ -271,6 +316,7 @@ def ref2va(
             kwargs["height"], kwargs["width"] = height, width
 
         out_path = os.path.join(workdir, f"{job}.mp4")
+        t0 = time.monotonic()
         with _state["lock"]:  # 单卡串行，避免显存打架
             results = pipe(**kwargs)
             encode_video(
@@ -280,16 +326,61 @@ def ref2va(
                 audio=results["audio"][0],
                 audio_sample_rate=results["sampling_rate"],
             )
-        return FileResponse(
-            out_path,
-            media_type="video/mp4",
-            filename=f"{job}.mp4",
-            background=BackgroundTask(shutil.rmtree, workdir, ignore_errors=True),
+        elapsed = round(time.monotonic() - t0, 1)
+
+        # 持久化输出：响应返回时 URL 必须立即可用
+        os.makedirs(OUTPUT_DIR, exist_ok=True)
+        final_path = os.path.join(OUTPUT_DIR, f"{job}.mp4")
+        shutil.move(out_path, final_path)
+        _cleanup_old_outputs()
+
+        rel_url = f"/v1/files/{job}.mp4"
+        base = PUBLIC_BASE_URL or str(request.base_url).rstrip("/")
+        return Ref2vaResponse(
+            job_id=job,
+            file=f"{job}.mp4",
+            url=f"{base}{rel_url}",
+            size_bytes=os.path.getsize(final_path),
+            elapsed_s=elapsed,
         )
     except HTTPException:
-        shutil.rmtree(workdir, ignore_errors=True)
         raise
     except Exception as e:  # noqa: BLE001
-        shutil.rmtree(workdir, ignore_errors=True)
         log.exception("ref2va failed")
         raise HTTPException(500, f"生成失败: {type(e).__name__}: {e}")
+    finally:
+        shutil.rmtree(workdir, ignore_errors=True)
+
+
+@app.get(
+    "/v1/files/{filename}",
+    summary="下载生成结果（MP4）",
+    response_class=FileResponse,
+    responses={
+        200: {
+            "description": "MP4 视频文件（24 fps，带音轨），浏览器打开可直接播放",
+            "content": {
+                "video/mp4": {
+                    "schema": {"type": "string", "format": "binary"},
+                    "example": "<二进制 MP4 数据>",
+                }
+            },
+        },
+        404: {
+            "description": "文件不存在或已过保留期被清理",
+            "content": {"application/json": {"example": {"detail": "file not found"}}},
+        },
+    },
+)
+def get_file(filename: str):
+    if not FILE_NAME_RE.match(filename):
+        raise HTTPException(404, "file not found")
+    path = os.path.join(OUTPUT_DIR, filename)
+    if not os.path.isfile(path):
+        raise HTTPException(404, "file not found")
+    return FileResponse(
+        path,
+        media_type="video/mp4",
+        filename=filename,
+        content_disposition_type="inline",
+    )

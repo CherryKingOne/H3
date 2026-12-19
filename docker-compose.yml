@@ -14,8 +14,12 @@ services:
       MEMORY_RESERVE_MARGIN: ${MEMORY_RESERVE_MARGIN:-}
       ATTN_BACKEND: ${ATTN_BACKEND:-}
       HF_HUB_OFFLINE: "1"
+      OUTPUT_DIR: /app/outputs
+      OUTPUT_TTL_HOURS: ${OUTPUT_TTL_HOURS:-168}
+      PUBLIC_BASE_URL: ${PUBLIC_BASE_URL:-}
     volumes:
       - ${HOST_MODEL_DIR:-/data/MINIMAX-H3/models/MiniMax-H3}:/models/MiniMax-H3:ro
+      - ${HOST_OUTPUT_DIR:-./outputs}:/app/outputs
     ipc: host
     shm_size: "16gb"
     deploy:
