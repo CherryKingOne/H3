@@ -1,0 +1,67 @@
+# SGLang 加速版 docker compose（sglang 分支）
+#
+# 用法（在 H3 仓库根目录）：
+#   docker compose -f docker-compose.sglang.yml up -d --build
+#   docker compose -f docker-compose.sglang.yml logs -f
+#
+# 启动前先停掉 main 分支的 diffusers 服务（约 75GB 内存），否则 host 内存不够会 OOM。
+# 接口：POST http://<host>:30010/v1/videos（SGLang 自带，异步），详见 docs/sglang.md。
+
+services:
+  sglang-h3:
+    build:
+      context: .
+      dockerfile: Dockerfile.sglang
+      args:
+        BASE_IMAGE: ${BASE_IMAGE:-lmsysorg/sglang:v0.5.19-cu129}
+        COMFY_KITCHEN_VERSION: ${COMFY_KITCHEN_VERSION:-0.2.32}
+    image: ${IMAGE:-h3-sglang:cu129-v0.5.19}
+    container_name: ${CONTAINER:-h3-sglang}
+    restart: unless-stopped
+    ports:
+      - "${PORT:-30010}:30010"
+    environment:
+      HF_HUB_OFFLINE: "${HF_HUB_OFFLINE:-1}"
+      PYTORCH_CUDA_ALLOC_CONF: "expandable_segments:True"
+      PYTHONUNBUFFERED: "1"
+    volumes:
+      # 模型根目录（含 FL2VA/、Ref2VA/、model_index.json），SGLang 读原始 checkpoint 分区
+      - ${MODEL_DIR:-/data/MINIMAX-H3/models/MiniMax-H3}:/models/MiniMax-H3:ro
+      # 参考素材目录：宿主机放图片/视频/音频，容器内按 /data/minimax-h3/xxx 读取（file:///data/minimax-h3/xxx）
+      - ${MEDIA_DIR:-/data/MINIMAX-H3/media}:/data/minimax-h3:ro
+      # 输出目录（可选，只用于容器内需要落盘的场景）
+      - ${OUTPUT_DIR:-./sglang_outputs}:/outputs
+    ipc: host
+    shm_size: "32gb"
+    command:
+      - sglang
+      - serve
+      - --model-path
+      - /models/MiniMax-H3
+      - --model-variant
+      - ${MODEL_VARIANT:-ref2va}
+      - --quantization
+      - ${QUANTIZATION:-kitchen_int8}
+      - --attention-backend
+      - ${ATTN_BACKEND:-fa}
+      - --performance-mode
+      - memory
+      - --layerwise-offload-components
+      - dit,text_encoder
+      - --dit-offload-prefetch-size
+      - "${DIT_PREFETCH:-1}"
+      - --dit-layerwise-resident-layers
+      - "${DIT_RESIDENT_LAYERS:-4}"
+      - --enable-torch-compile
+      - "false"
+      - --host
+      - 0.0.0.0
+      - --port
+      - "30010"
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]

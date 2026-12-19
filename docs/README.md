@@ -1,5 +1,7 @@
 # H3 Ref2VA 接口文档
 
+> 如果你在 **`sglang` 分支**：推理走 SGLang Docker，接口是 SGLang 自带的 `POST /v1/videos`（异步，端口 30010），完整文档见 [sglang.md](./sglang.md)。下面这份是 **`main` 分支** diffusers + FastAPI 服务的接口文档。
+
 服务实现：`app/server.py`（FastAPI）。一个接口一个文档：
 
 | 接口 | 方法 | 文档 | 用途 |

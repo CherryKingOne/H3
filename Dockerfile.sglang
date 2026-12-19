@@ -1,0 +1,22 @@
+# SGLang 加速版镜像（sglang 分支）
+#
+# 基础镜像选 lmsysorg/sglang:v0.5.19-cu129：
+# - SGLang 从 v0.5.20 起只发 CUDA 13（cu130）镜像，v0.5.19-cu129 是最后一个 CUDA 12 镜像；
+# - v0.5.19 自带 MiniMax-H3 的 RTX 4090 24GB 消费卡配方：
+#     --quantization kitchen_int8 + --layerwise-offload-components dit,text_encoder + --attention-backend fa
+#
+# 我们的机器：48GB 魔改 RTX 4090（Ada，CC 8.9）+ 驱动 570.133.07（CUDA 12.8 封顶）+ 94GB 内存。
+# 4090（CC 8.9）上 kitchen_int8 走 comfy-kitchen 的 ConvRot INT8 kernel，官方镜像默认没装，
+# 所以这里补装 comfy-kitchen（走清华 PyPI 镜像）。
+# 版本固定在 0.2.32（v0.5.19 发布前后的 PyPI 版本），避免后续版本改 op 签名；需要时可 --build-arg 覆盖。
+ARG BASE_IMAGE=lmsysorg/sglang:v0.5.19-cu129
+FROM ${BASE_IMAGE}
+
+ARG COMFY_KITCHEN_VERSION=0.2.32
+
+ENV PIP_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple \
+    PIP_TRUSTED_HOST=pypi.tuna.tsinghua.edu.cn \
+    PIP_DISABLE_PIP_VERSION_CHECK=1
+
+RUN python -c "import comfy_kitchen" 2>/dev/null || python -m pip install --no-cache-dir "comfy-kitchen==${COMFY_KITCHEN_VERSION}"
+RUN python -c "import comfy_kitchen; print('comfy_kitchen import OK')"

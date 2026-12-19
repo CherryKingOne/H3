@@ -1,5 +1,9 @@
 # MiniMax-H3 Ref2VA 本地部署（diffusers + FastAPI，不用 SGLang / vLLM）
 
+> **分支说明**
+> - `main`：diffusers + FastAPI 方案（`/v1/ref2va`，端口 8000），本文档描述的就是它。
+> - `sglang`：SGLang 加速方案——`lmsysorg/sglang:v0.5.19-cu129` Docker 镜像 + 4090 消费卡配方（`kitchen_int8` + 逐层 offload），SGLang 自带 `/v1/videos` 异步接口，端口 30010。面向 48GB 4090 / 驱动 570（CUDA 12.8 封顶）/ 94GB 内存。完整说明见 **[docs/sglang.md](docs/sglang.md)**。
+
 这套文件用 **diffusers 官方 `ModularPipeline`（workflow="ref2va"）+ FastAPI** 把 MiniMax-H3 的 Ref2VA 参考生视频模型包成 HTTP 服务，全程不依赖 SGLang、vLLM、ComfyUI 这类推理/加速框架，只用 PyTorch（CUDA 12.8）、diffusers、transformers。
 
 | 文件 | 作用 |
@@ -12,6 +16,11 @@
 | `scripts/run_docker.sh` | 不想用 compose 时的一键 build + run 脚本 |
 | `app/server.py` | FastAPI 服务：加载模型，暴露 `/v1/ref2va`、`/healthz` |
 | `docs/` | **接口文档**，一个接口一个文件：[docs/README.md](docs/README.md)（索引）｜[docs/ref2va.md](docs/ref2va.md)（生成视频）｜[docs/healthz.md](docs/healthz.md)（健康检查） |
+| `Dockerfile.sglang` | （**sglang 分支**）基于 `lmsysorg/sglang:v0.5.19-cu129` 的镜像，补装 `comfy-kitchen` |
+| `docker-compose.sglang.yml` | （**sglang 分支**）SGLang 服务 compose（端口 30010，接口 `/v1/videos`） |
+| `scripts/run_sglang.sh` | （**sglang 分支**）冒烟测试 / 参数自检 / 启动 / 日志 / 状态 / 停止 |
+| `scripts/sglang_ref2va.py` | （**sglang 分支**）向 SGLang `/v1/videos` 提交 Ref2VA 并下载 mp4 的小客户端 |
+| `docs/sglang.md` | （**sglang 分支**）SGLang 加速部署完整步骤、接口字段与调优 |
 
 ## 0. 先补下 diffusers 格式的权重（重要）
 
@@ -162,6 +171,18 @@ bash scripts/run_docker.sh
 `bf16` 模式下权重全在 host 内存里，建议内存 ≥ 128GB（61.7GB transformer + 62.1GB text encoder）。
 
 ## 4. 说明和限制
+
+> **SGLang 加速分支（`sglang`）怎么用**：切到 `sglang` 分支后走 SGLang Docker，不用本文件的 `run_local.sh` / `run_docker.sh`。
+>
+> ```bash
+> bash scripts/run_sglang.sh smoke   # 先验证 570 驱动能带动 cu129
+> bash scripts/run_sglang.sh flags
+> bash scripts/run_sglang.sh start   # 启动前先停掉 main 的 diffusers 服务，释放约 75GB 内存
+> bash scripts/run_sglang.sh logs    # 等 /health 返回 200（{"status":"ok"}）
+> python3 scripts/sglang_ref2va.py --prompt '<Picture 1> 中的人物对着镜头微笑' --image 人物.png -o out.mp4
+> ```
+>
+> 完整步骤、接口字段、调优参数（`DIT_RESIDENT_LAYERS`、`ATTN_BACKEND` 等）见 [docs/sglang.md](docs/sglang.md)。
 
 - 常见报错：`ValueError: low_cpu_mem_usage cannot be False or None when using quantization.` — diffusers 0.43 的 MiniMax-H3 文档示例里写了 `low_cpu_mem_usage=False`，但 0.43 代码在量化加载时强制要求 `low_cpu_mem_usage=True`（默认值），传 False 会直接报错。本仓库 `app/server.py` 已去掉该参数，`git pull` 后重跑即可。
 - 启动日志里 torchao 的 `Failed to load ... _C_mxfp8 / _C_cutlass_90a` 警告只是 torchao 的可选 GPU kernel（Blackwell mxfp8、SM90 CUTLASS）没加载，int8 weight-only 用不到，可以忽略。
