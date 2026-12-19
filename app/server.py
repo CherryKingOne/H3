@@ -161,6 +161,8 @@ def healthz():
 @app.post(
     "/v1/ref2va",
     summary="参考素材生成视频（Ref2VA）",
+    # 成功响应是 MP4 文件二进制而不是 JSON：用 FileResponse 作 response_class，Swagger 的 200 就只显示 video/mp4，不会再带一个空的 application/json
+    response_class=FileResponse,
     responses={
         200: {
             "description": "生成成功：带音轨的 MP4 视频二进制（24fps）。用 curl -o out.mp4 保存。",
