@@ -122,7 +122,7 @@ curl http://127.0.0.1:8000/healthz
 
 ```bash
 curl -sS -X POST http://127.0.0.1:8000/v1/ref2va \
-  -F 'prompt=<Picture 1> 中的人物对着镜头微笑，镜头缓慢推近，画面稳定。' \
+  --form-string 'prompt=<Picture 1> 中的人物对着镜头微笑，镜头缓慢推近，画面稳定。' \
   -F 'num_frames=124' \
   -F 'seed=3101' \
   -F 'height=544' \
@@ -130,6 +130,8 @@ curl -sS -X POST http://127.0.0.1:8000/v1/ref2va \
   -F 'images=@/path/to/reference.png' \
   -o ref2va.mp4 -w 'HTTP %{http_code}，耗时 %{time_total}s\n'
 ```
+
+> `prompt` 用 `--form-string` 而不是 `-F`：prompt 以 `<Picture 1>` 开头，curl 的 `-F` 遇到 `<` 开头的值会当成“从本地文件读内容”，报 `curl: (26) ...`，请求发不出去。其它字段照常用 `-F`。
 
 字段速览：
 
