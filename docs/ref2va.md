@@ -53,9 +53,27 @@
 
 
 
-* Body：MP4 视频文件二进制（带音轨）。
+请求成功时返回的是**二进制 MP4 文件**，不是 JSON。原始 HTTP 响应示例：
 
-* 用 `curl -o out.mp4` 保存即可。
+```http
+HTTP/1.1 200 OK
+date: Sat, 19 Dec 2026 04:05:12 GMT
+server: uvicorn
+content-type: video/mp4
+content-disposition: attachment; filename="7c1f0b8e4a5d4d0f9a2b3c4d5e6f7a8b.mp4"
+content-length: 6830000
+
+<二进制 MP4 数据：文件头含 ftyp，24fps，带音轨>
+```
+
+| 响应头 | 示例值 | 说明 |
+| --- | --- | --- |
+| `content-type` | `video/mp4` | 响应体是 MP4 视频文件 |
+| `content-disposition` | `attachment; filename="7c1f0b8e...f7a8b.mp4"` | `<job>` 为服务端生成的 32 位随机十六进制任务号，工具保存时按这个名字 |
+| `content-length` | `6830000` | 视频文件字节数（几 MB 到几十 MB，取决于时长 / 分辨率） |
+
+* Body：MP4 视频文件二进制（24fps，带音轨）；用 `curl -o out.mp4` 直接保存即可。
+* 保存后校验：`file out.mp4` 应显示 `ISO Media` / `MP4`，`ls -lh` 一般几 MB 以上。
 
 ### 错误
 
@@ -86,6 +104,50 @@
 > `cat out.mp4`
 >
 >  看报错 JSON。
+
+### 完整报错响应示例（JSON）
+
+所有错误都返回 `application/json`，结构统一为 `{"detail": ...}`：
+
+**400 Bad Request**（没传参考文件 / height、width 不成对）
+
+```http
+HTTP/1.1 400 Bad Request
+content-type: application/json
+
+{"detail":"至少上传一个参考文件（images / videos / audios 任意一个）"}
+```
+
+```json
+{"detail":"height 和 width 要么都不传，要么都传（32 的倍数）"}
+```
+
+**422 Unprocessable Entity**（缺 `prompt` 或字段类型不对，FastAPI 自动校验）
+
+```json
+{
+  "detail": [
+    {
+      "type": "missing",
+      "loc": ["body", "prompt"],
+      "msg": "Field required",
+      "input": null
+    }
+  ]
+}
+```
+
+**500 Internal Server Error**（生成过程报错，具体异常看服务端日志）
+
+```json
+{"detail":"生成失败: ValueError: ..."}
+```
+
+**503 Service Unavailable**（模型还没加载好）
+
+```json
+{"detail":"model is still loading"}
+```
 
 ## curl 示例
 

@@ -121,10 +121,31 @@ async def lifespan(app: FastAPI):
     _state["pipe"] = None
 
 
-app = FastAPI(title="MiniMax-H3 Ref2VA (diffusers)", lifespan=lifespan)
+app = FastAPI(
+    title="MiniMax-H3 Ref2VA (diffusers)",
+    description="MiniMax-H3 ref2va 工作流（diffusers ModularPipeline + FastAPI）：上传参考图 / 视频 / 音频，生成带音轨的 MP4 视频。详细字段说明见仓库 docs/ref2va.md、docs/healthz.md。",
+    lifespan=lifespan,
+)
 
 
-@app.get("/healthz")
+@app.get(
+    "/healthz",
+    summary="健康检查",
+    responses={
+        200: {
+            "description": "服务状态：status=ok 表示模型已加载、可以调用 /v1/ref2va",
+            "content": {
+                "application/json": {
+                    "example": {
+                        "status": "ok",
+                        "load_mode": "int8",
+                        "gpu": {"name": "NVIDIA GeForce RTX 4090", "mem_total_gb": 48.0},
+                    }
+                }
+            },
+        }
+    },
+)
 def healthz():
     gpu = None
     if torch.cuda.is_available():
@@ -137,7 +158,64 @@ def healthz():
     }
 
 
-@app.post("/v1/ref2va")
+@app.post(
+    "/v1/ref2va",
+    summary="参考素材生成视频（Ref2VA）",
+    responses={
+        200: {
+            "description": "生成成功：带音轨的 MP4 视频二进制（24fps）。用 curl -o out.mp4 保存。",
+            "content": {
+                "video/mp4": {
+                    "schema": {"type": "string", "format": "binary"},
+                    "example": "<二进制 MP4 数据：文件头含 ftyp，24fps，带音轨>",
+                }
+            },
+            "headers": {
+                "Content-Disposition": {
+                    "description": 'attachment; filename="<job>.mp4"，<job> 为 32 位随机十六进制任务号',
+                    "schema": {"type": "string"},
+                }
+            },
+        },
+        400: {
+            "description": "参数问题：没传参考文件 / height 与 width 不成对",
+            "content": {
+                "application/json": {
+                    "example": {"detail": "至少上传一个参考文件（images / videos / audios 任意一个）"}
+                }
+            },
+        },
+        422: {
+            "description": "FastAPI 参数校验失败（如缺 prompt、字段类型不对）",
+            "content": {
+                "application/json": {
+                    "example": {
+                        "detail": [
+                            {
+                                "type": "missing",
+                                "loc": ["body", "prompt"],
+                                "msg": "Field required",
+                                "input": None,
+                            }
+                        ]
+                    }
+                }
+            },
+        },
+        500: {
+            "description": "生成过程报错（参考素材格式 / 时长不符、显存 / 内存问题等）",
+            "content": {
+                "application/json": {"example": {"detail": "生成失败: ValueError: ..."}}
+            },
+        },
+        503: {
+            "description": "模型还没加载好",
+            "content": {
+                "application/json": {"example": {"detail": "model is still loading"}}
+            },
+        },
+    },
+)
 def ref2va(
     prompt: str = Form(...),
     num_frames: int = Form(124),
