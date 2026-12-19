@@ -59,7 +59,8 @@ def _build_pipe():
                         "norm_out", "proj_out", "audio_proj_out",
                     ],
                 ),
-                low_cpu_mem_usage=False,
+                # 注意：不要传 low_cpu_mem_usage=False。diffusers 0.43 文档里写了这句是过时笔误，
+                # 量化加载时 modeling_utils 会强制要求 low_cpu_mem_usage=True（默认值），传 False 直接抛 ValueError。
             ),
             text_encoder=Qwen3VLForConditionalGeneration.from_pretrained(
                 MODEL_PATH,

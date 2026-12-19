@@ -155,6 +155,9 @@ bash scripts/run_docker.sh
 
 ## 4. 说明和限制
 
+- 常见报错：`ValueError: low_cpu_mem_usage cannot be False or None when using quantization.` — diffusers 0.43 的 MiniMax-H3 文档示例里写了 `low_cpu_mem_usage=False`，但 0.43 代码在量化加载时强制要求 `low_cpu_mem_usage=True`（默认值），传 False 会直接报错。本仓库 `app/server.py` 已去掉该参数，`git pull` 后重跑即可。
+- 启动日志里 torchao 的 `Failed to load ... _C_mxfp8 / _C_cutlass_90a` 警告只是 torchao 的可选 GPU kernel（Blackwell mxfp8、SM90 CUTLASS）没加载，int8 weight-only 用不到，可以忽略。
+
 - 这是 diffusers 的参考实现，没有 SGLang 的 Ulysses 多卡并行、在线 FP8、稀疏注意力、Cache-DiT 等优化，一条几分钟属于正常。
 - 服务里用一把锁把生成串行化（单卡同时只跑一个请求）；要并发就起多个实例。
 - 如果 `from diffusers import ModularPipeline` 报错，说明环境里的 diffusers 太旧——Dockerfile / run_local.sh 装的都是 diffusers>=0.43；Docker 方式重新 build，源码方式 `rm -rf .venv` 后重跑即可。
