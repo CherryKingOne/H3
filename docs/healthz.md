@@ -1,30 +1,38 @@
-# GET /healthz —— 健康检查
+# GET /healthz
 
-检查服务是否已经加载完模型、能不能接生成请求。
+健康检查接口。返回服务是否已加载完模型，以及 GPU 基本信息。
 
-## 请求
+## 1. 接口概述
 
-| 项 | 值 |
-|---|---|
+| 项目 | 内容 |
+| --- | --- |
 | 方法 | `GET` |
 | 路径 | `/healthz` |
-| 参数 | 无（无 query、无 body） |
+| 请求参数 | 无（无路径参数、查询参数、请求体） |
+| 成功响应 | `200 OK`，`application/json` |
+| 鉴权 | 无 |
+
+## 2. 请求示例
 
 ```bash
-curl -s http://127.0.0.1:8000/healthz
+curl -sS http://127.0.0.1:8000/healthz
 ```
 
-## 响应 200（`application/json`）
+## 3. 响应
+
+### 3.1 响应字段
 
 | 字段 | 类型 | 说明 |
-|---|---|---|
-| `status` | string | `ok` = 模型已加载，可以调用 `/v1/ref2va`；`loading` = 模型还没加载好 |
-| `load_mode` | string | 加载模式：`int8`（默认，48GB 卡）或 `bf16` |
-| `gpu` | object \| null | 显卡信息；`torch.cuda` 不可用时为 `null` |
-| `gpu.name` | string | 显卡型号，如 `NVIDIA GeForce RTX 4090` |
-| `gpu.mem_total_gb` | number | 显存总量（GB），如 `48.0` |
+| --- | --- | --- |
+| `status` | string | 服务状态：`ok` 表示模型已加载、可调用 `/v1/ref2va`；`loading` 表示模型未就绪 |
+| `load_mode` | string | 加载模式：`int8` 或 `bf16` |
+| `gpu` | object \| null | GPU 信息；`torch.cuda.is_available()` 为 `false` 时为 `null` |
+| `gpu.name` | string | GPU 型号 |
+| `gpu.mem_total_gb` | number | 显存总量（GiB，保留 1 位小数） |
 
-示例：
+### 3.2 响应示例
+
+`200 OK`
 
 ```json
 {
@@ -37,11 +45,10 @@ curl -s http://127.0.0.1:8000/healthz
 }
 ```
 
-## 说明
+## 4. 说明
 
-- 模型加载阶段（10–15 分钟）uvicorn 还没开始接受连接，curl 会连接失败或超时，这是正常的；日志出现 `pipeline ready` 后就会返回 `ok`。
-- 探活只用这个接口，不要用 `/v1/ref2va` 探活（一次要几分钟，还占着显卡）。
-- 脚本里探活：
+- 模型加载期间（约 10–15 分钟）uvicorn 尚未监听端口，请求会连接失败；服务端日志出现 `pipeline ready` 后返回 `ok`。
+- 本接口无副作用，可用于监控探活：
 
 ```bash
 curl -fsS -m 5 http://127.0.0.1:8000/healthz | grep -q '"status":"ok"' && echo UP || echo DOWN
